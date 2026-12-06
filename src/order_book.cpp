@@ -37,6 +37,39 @@ bool reject(OrderId id, RejectReason reason, OrderBook::Events& out) {
 
 }  // namespace
 
+// ---- Queues of orders at one price ---------------------------------------
+
+void OrderBook::append(Level& level, Slot slot) {
+    OrderPool::Node& node = pool_[slot];
+    node.prev = level.tail;
+    node.next = OrderPool::kNone;
+
+    if (level.tail == OrderPool::kNone) {
+        level.head = slot;  // the queue was empty
+    } else {
+        pool_[level.tail].next = slot;
+    }
+    level.tail = slot;
+}
+
+void OrderBook::unlink(Level& level, Slot slot) {
+    const OrderPool::Node& node = pool_[slot];
+
+    // Join the order ahead of this one to the order behind it. If there is no
+    // order ahead, this was the front, so the level's head moves instead; and
+    // likewise for the back.
+    if (node.prev == OrderPool::kNone) {
+        level.head = node.next;
+    } else {
+        pool_[node.prev].next = node.next;
+    }
+    if (node.next == OrderPool::kNone) {
+        level.tail = node.prev;
+    } else {
+        pool_[node.next].prev = node.prev;
+    }
+}
+
 // ---- Matching ------------------------------------------------------------
 
 template <typename Levels, typename Crosses>
@@ -49,7 +82,8 @@ void OrderBook::match(Order& incoming, Levels& opposite, Crosses crosses, Events
 
         Level& level = best->second;
         while (incoming.quantity > 0 && !level.empty()) {
-            Order& resting = level.front();  // oldest order at this price
+            const Slot slot = level.head;  // oldest order at this price
+            Order& resting = pool_[slot].order;
             const Quantity fill = std::min(incoming.quantity, resting.quantity);
 
             // A trade always happens at the resting order's price.
@@ -59,7 +93,8 @@ void OrderBook::match(Order& incoming, Levels& opposite, Crosses crosses, Events
 
             if (resting.quantity == 0) {
                 index_.erase(resting.id);
-                level.pop_front();
+                unlink(level, slot);
+                pool_.release(slot);
             }
         }
 
@@ -71,9 +106,9 @@ void OrderBook::match(Order& incoming, Levels& opposite, Crosses crosses, Events
 
 template <typename Levels>
 void OrderBook::rest(const Order& order, Levels& own_side) {
-    Level& level = own_side[order.price];  // creates the level if it is new
-    level.push_back(order);                // back of the queue: newest order
-    index_[order.id] = Locator{order.side, order.price, std::prev(level.end())};
+    const Slot slot = pool_.allocate(order);
+    append(own_side[order.price], slot);  // creates the level if it is new
+    index_[order.id] = slot;
 }
 
 void OrderBook::execute(Order& incoming, OrderType type, Events& out) {
@@ -132,7 +167,7 @@ bool OrderBook::cancel(OrderId id, Events& out) {
         return reject(id, RejectReason::UnknownOrder, out);
     }
 
-    out.push_back(cancelled(*entry->second.position));
+    out.push_back(cancelled(pool_[entry->second].order));
     remove(entry);
     return true;
 }
@@ -149,7 +184,7 @@ bool OrderBook::modify(OrderId id, Price new_price, Quantity new_quantity, Event
         return reject(id, RejectReason::InvalidPrice, out);
     }
 
-    Order& current = *entry->second.position;
+    Order& current = pool_[entry->second].order;
 
     if (new_price == current.price && new_quantity <= current.quantity) {
         // Shrinking an order does not disadvantage anyone behind it, so it
@@ -172,21 +207,23 @@ bool OrderBook::modify(OrderId id, Price new_price, Quantity new_quantity, Event
 // ---- Removal -------------------------------------------------------------
 
 template <typename Levels>
-void OrderBook::erase_from(Levels& side, const Locator& where) {
-    const auto level = side.find(where.price);
-    level->second.erase(where.position);
+void OrderBook::erase_from(Levels& side, Price price, Slot slot) {
+    const auto level = side.find(price);
+    unlink(level->second, slot);
     if (level->second.empty()) {
         side.erase(level);
     }
 }
 
 void OrderBook::remove(Index::iterator entry) {
-    const Locator where = entry->second;
-    if (where.side == Side::Buy) {
-        erase_from(bids_, where);
+    const Slot slot = entry->second;
+    const Order& order = pool_[slot].order;
+    if (order.side == Side::Buy) {
+        erase_from(bids_, order.price, slot);
     } else {
-        erase_from(asks_, where);
+        erase_from(asks_, order.price, slot);
     }
+    pool_.release(slot);
     index_.erase(entry);
 }
 
@@ -206,22 +243,18 @@ std::optional<Price> OrderBook::best_ask() const {
     return asks_.begin()->first;
 }
 
-namespace {
-
 template <typename Levels>
-Quantity total_at(const Levels& side, Price price) {
+Quantity OrderBook::total_at(const Levels& side, Price price) const {
     const auto level = side.find(price);
     if (level == side.end()) {
         return 0;
     }
     Quantity total = 0;
-    for (const Order& order : level->second) {
-        total += order.quantity;
+    for (Slot slot = level->second.head; slot != OrderPool::kNone; slot = pool_[slot].next) {
+        total += pool_[slot].order.quantity;
     }
     return total;
 }
-
-}  // namespace
 
 Quantity OrderBook::volume_at(Side side, Price price) const {
     return side == Side::Buy ? total_at(bids_, price) : total_at(asks_, price);

@@ -4,7 +4,7 @@ A limit order book and matching engine in C++17. It takes buy and sell orders,
 matches them by **price-time priority**, and reports everything that happens
 as a stream of events.
 
-> Status: Phase 3 of 7 complete (benchmarked baseline). See the roadmap below.
+> Status: Phase 4 of 7 in progress (optimisation, step 1 of 3 done). See the roadmap below.
 
 ## What it does today
 
@@ -141,8 +141,9 @@ Phase 4 are shown to be faster without being different.
 
 **Baseline results**
 
-These are the numbers for the simple data structures described under Design
-notes, before any optimisation. Phase 4 is measured against them.
+These are the numbers for the first version, which used `std::map`,
+`std::list` and `std::unordered_map`, before any optimisation. The
+optimisation log below is measured against them.
 
 Machine: 12th Gen Intel Core i3-1220P, WSL2 (Ubuntu), GCC 15.2.0, Release
 build, single thread. Workload: the default (2,000,000 commands, about 10,000 orders
@@ -168,6 +169,48 @@ single command in the run took 459 microseconds. Outliers of that size are
 most likely the operating system pausing the program or a slow memory
 allocation rather than the matching logic; Phase 4 investigates.
 
+## Optimisation log
+
+Each optimisation follows the same routine: profile to find the most expensive
+thing, change only that, confirm the checksum is unchanged, then measure. The
+raw benchmark output for every step is kept in `bench/results/`.
+
+### Where the time went
+
+The baseline was profiled with Callgrind, which counts the processor
+instructions executed by each function, on a 400,000-command stream. It
+averaged 502 instructions per command:
+
+| Share | Instructions per command | Spent on |
+|---|---|---|
+| 34% | 171 | Memory allocation (`malloc` and `free`) |
+| 21% | 105 | The matching logic itself |
+| 17% | 86 | Looking up orders by ID (`std::unordered_map`) |
+| 13% | 66 | Finding price levels (`std::map`) |
+| 11% | 57 | Appending to the event list |
+| 4% | 18 | Order queues and everything else |
+
+The matching logic was a fifth of the work. The largest single cost was
+memory allocation: every order that waited in the book needed two allocations
+(a `std::list` node and a hash-map node) and two matching frees when it left.
+
+### Step 1: order pool and intrusive queues
+
+**Change.** Waiting orders now live in a pool: one array whose slots are
+recycled as orders leave and arrive (`include/ome/order_pool.hpp`). Each slot
+carries `prev` and `next` links, so the queue at a price level is threaded
+through the orders themselves instead of through separately allocated
+`std::list` nodes. A price level shrinks to two indices: the front and the
+back of its queue.
+
+**Why it helps.** Once the pool has grown to the size the book needs, placing
+an order takes a slot off the free list instead of calling `malloc`, and the
+orders sit next to each other in memory rather than scattered across the heap.
+
+**Effect on the profile.** Instructions per command fell from 502 to 428.
+Allocation fell from 171 to 86, exactly half, because the hash map still
+allocates one node per order. That is the next target.
+
 ## How it is tested
 
 | Test | What it checks |
@@ -175,6 +218,7 @@ allocation rather than the matching logic; Phase 4 investigates.
 | Unit tests (`order_book_test.cpp`) | One behaviour each: fills, priority, each order type, cancel, modify, rejects |
 | Replay tests (`replay_test.cpp`) | The text format, and that a scenario file produces exactly the expected event file |
 | Differential test (`differential_test.cpp`) | 100,000 random commands produce exactly the same events as a second, deliberately simple implementation |
+| Pool tests (`order_pool_test.cpp`) | Slots are recycled, reused slots start clean, and the pool stops growing once it is recycling |
 | Workload tests (`workload_test.cpp`) | The benchmark's order generator is repeatable and produces the mix it claims: orders trade, prices move, the book stays near its target depth |
 
 The differential test is the safety net for later phases. When the data
@@ -185,6 +229,7 @@ structures are replaced with faster ones, it proves the behaviour is unchanged.
 ```
 include/ome/types.hpp          orders, events and the basic types
 include/ome/order_book.hpp     OrderBook interface
+include/ome/order_pool.hpp     recycled storage for waiting orders
 include/ome/replay.hpp         text format for commands and events
 src/order_book.cpp             matching, resting, cancel and modify logic
 src/replay.cpp                 parsing commands, formatting events
@@ -192,6 +237,7 @@ src/main.cpp                   ome_demo
 src/replay_main.cpp            ome_replay
 bench/workload.hpp, .cpp       generator of realistic order streams
 bench/benchmark.cpp            ome_bench
+bench/results/                 saved benchmark output for each optimisation step
 tests/                         unit, replay, differential and workload tests
 tests/data/                    scenario file and its expected output
 ```
@@ -207,12 +253,13 @@ price down and asks from the lowest price up, so the best price on either side
 is always the first element. Finding or creating a level is O(log L) for L
 price levels.
 
-**Each price level is a FIFO list.** New orders join the back and fills come
-from the front, which is what gives time priority.
+**Each price level is a FIFO queue.** New orders join the back and fills come
+from the front, which is what gives time priority. The queue is an intrusive
+doubly linked list through the order pool (see the optimisation log).
 
 **Cancel is O(1) after the lookup.** A hash map from order ID to the order's
-position in its list means a cancel does not search the book. `std::list` is
-used because its iterators stay valid when other orders are added or removed.
+pool slot means a cancel does not search the book, and the order's own links
+let it be removed from the middle of its queue directly.
 
 **Trades happen at the resting order's price.** If a seller is waiting at 100
 and a buyer arrives willing to pay 105, they trade at 100.
@@ -227,8 +274,9 @@ and trades immediately if that price crosses the other side.
 `std::vector<Event>` passed in by the caller, who can clear and reuse it, so
 reporting events does not require a fresh allocation per order.
 
-These are the simple, correct choices. Phase 4 replaces several of them with
-faster structures and records the measured difference.
+The first version used the simplest correct structures throughout
+(`std::map`, `std::list`, `std::unordered_map`). Phase 4 replaces them one at
+a time and records what each change gained.
 
 ## Roadmap
 

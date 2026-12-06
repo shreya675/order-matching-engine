@@ -2,12 +2,12 @@
 
 #include <cstddef>
 #include <functional>
-#include <list>
 #include <map>
 #include <optional>
 #include <unordered_map>
 #include <vector>
 
+#include "ome/order_pool.hpp"
 #include "ome/types.hpp"
 
 namespace ome {
@@ -58,23 +58,28 @@ public:
     bool contains(OrderId id) const { return index_.count(id) != 0; }
 
 private:
-    // All orders at one price, oldest at the front. std::list is used because
-    // its iterators stay valid when other elements are added or removed, so
-    // each order's position can be remembered for O(1) cancellation.
-    using Level = std::list<Order>;
+    using Slot = OrderPool::Slot;
+
+    // All orders at one price, as a first-in-first-out queue. The orders
+    // themselves live in the pool; a level only records which slot is at the
+    // front (the oldest order) and which is at the back (the newest). Each
+    // order's `prev` and `next` chain the rest together, so an order can be
+    // taken out of the middle in O(1) without searching.
+    struct Level {
+        Slot head = OrderPool::kNone;
+        Slot tail = OrderPool::kNone;
+
+        bool empty() const { return head == OrderPool::kNone; }
+    };
 
     // Bids iterate from the highest price down, asks from the lowest price up,
     // so begin() is always the best price on either side.
     using BidLevels = std::map<Price, Level, std::greater<Price>>;
     using AskLevels = std::map<Price, Level>;
 
-    // Where a waiting order lives, so cancel() does not have to search.
-    struct Locator {
-        Side side;
-        Price price;
-        Level::iterator position;
-    };
-    using Index = std::unordered_map<OrderId, Locator>;
+    // Which pool slot each waiting order is in, so cancel() does not have to
+    // search. The slot's Order already records its side and price.
+    using Index = std::unordered_map<OrderId, Slot>;
 
     // Match `incoming`, then rest or cancel whatever is left, by order type.
     void execute(Order& incoming, OrderType type, Events& out);
@@ -87,12 +92,20 @@ private:
     template <typename Levels>
     void rest(const Order& order, Levels& own_side);
 
-    // Take a waiting order out of its price level and out of the index.
+    // Take a waiting order out of its price level, the index and the pool.
     void remove(Index::iterator entry);
 
     template <typename Levels>
-    void erase_from(Levels& side, const Locator& where);
+    void erase_from(Levels& side, Price price, Slot slot);
 
+    template <typename Levels>
+    Quantity total_at(const Levels& side, Price price) const;
+
+    // Queue operations on one price level.
+    void append(Level& level, Slot slot);  // join the back of the queue
+    void unlink(Level& level, Slot slot);  // leave the queue from anywhere in it
+
+    OrderPool pool_;
     BidLevels bids_;
     AskLevels asks_;
     Index index_;

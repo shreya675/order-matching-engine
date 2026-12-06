@@ -1,0 +1,29 @@
+Order matching engine benchmark
+  compiler      GCC 15.2.0
+
+Workload (seed 42)
+  commands      2,000,000 measured, after 10,000 to pre-fill the book
+    new limit    45.7%
+    new IOC       6.0%
+    new market    2.9%
+    cancel       40.6%
+    modify        4.8%
+  book depth    10,000 orders at start, between 9,812 and 10,460 during the run
+  trade prices  between 9798 and 10013 ticks
+  outcome       281,350 trades, 7,859 rejects, 2,284,355 events in total
+  checksum      d0dcbb1111e1afb8
+
+Throughput (5 runs of the whole stream)
+  median        9,602,333 commands/second
+  best          9,795,469 commands/second
+  worst         9,230,487 commands/second
+
+Latency per command, in nanoseconds
+  (each figure includes about 21 ns for reading the clock)
+                    count      p50      p90      p99    p99.9        max
+  all           2,000,000      128      195      339      794     509501
+  new limit       914,370      113      159      274      586     509501
+  new IOC         119,079      103      185      336      766     103848
+  new market       58,981      106      190      341      785     266860
+  cancel          812,039      146      199      355      952     204758
+  modify           95,531      213      300      509     1057      98338
