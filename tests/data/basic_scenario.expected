@@ -1,0 +1,40 @@
+ACCEPTED id=1 side=BUY price=10000 qty=50
+ACCEPTED id=2 side=BUY price=10000 qty=30
+ACCEPTED id=3 side=BUY price=9950 qty=40
+ACCEPTED id=4 side=SELL price=10050 qty=40
+ACCEPTED id=5 side=SELL price=10050 qty=25
+ACCEPTED id=6 side=SELL price=10100 qty=60
+ACCEPTED id=7 side=BUY price=10050 qty=60
+TRADE incoming=7 resting=4 price=10050 qty=40
+TRADE incoming=7 resting=5 price=10050 qty=20
+ACCEPTED id=8 side=SELL price=0 qty=100
+TRADE incoming=8 resting=1 price=10000 qty=50
+TRADE incoming=8 resting=2 price=10000 qty=30
+TRADE incoming=8 resting=3 price=9950 qty=20
+ACCEPTED id=9 side=BUY price=10050 qty=20
+TRADE incoming=9 resting=5 price=10050 qty=5
+CANCELLED id=9 qty=15
+ACCEPTED id=10 side=SELL price=10100 qty=15
+MODIFIED id=6 price=10100 qty=10
+ACCEPTED id=11 side=BUY price=10100 qty=12
+TRADE incoming=11 resting=6 price=10100 qty=10
+TRADE incoming=11 resting=10 price=10100 qty=2
+ACCEPTED id=12 side=BUY price=9950 qty=10
+MODIFIED id=3 price=10100 qty=20
+TRADE incoming=3 resting=10 price=10100 qty=13
+ACCEPTED id=13 side=BUY price=9950 qty=5
+MODIFIED id=12 price=9950 qty=25
+ACCEPTED id=14 side=SELL price=9950 qty=20
+TRADE incoming=14 resting=3 price=10100 qty=7
+TRADE incoming=14 resting=13 price=9950 qty=5
+TRADE incoming=14 resting=12 price=9950 qty=8
+CANCELLED id=12 qty=17
+REJECTED id=12 reason=UNKNOWN_ORDER
+REJECTED id=15 reason=ZERO_QUANTITY
+REJECTED id=16 reason=INVALID_PRICE
+ACCEPTED id=17 side=SELL price=10200 qty=10
+REJECTED id=17 reason=DUPLICATE_ID
+REJECTED id=99 reason=UNKNOWN_ORDER
+REJECTED id=17 reason=ZERO_QUANTITY
+ACCEPTED id=18 side=SELL price=0 qty=30
+CANCELLED id=18 qty=30

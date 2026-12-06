@@ -1,0 +1,46 @@
+# A walk through every feature of the book. Prices are in ticks (paise).
+# The events this file must produce are in basic_scenario.expected.
+
+# Build a book with two bid levels and two ask levels. Nothing crosses yet.
+NEW 1 BUY LIMIT 10000 50
+NEW 2 BUY LIMIT 10000 30
+NEW 3 BUY LIMIT 9950 40
+NEW 4 SELL LIMIT 10050 40
+NEW 5 SELL LIMIT 10050 25
+NEW 6 SELL LIMIT 10100 60
+
+# A limit order that crosses: fills order 4 completely, then part of order 5.
+NEW 7 BUY LIMIT 10050 60
+
+# A market order sweeps both bid levels, best price first.
+NEW 8 SELL MARKET 100
+
+# Immediate-or-cancel: only 5 are available at its limit, the other 15 are cancelled.
+NEW 9 BUY IOC 10050 20
+
+# Shrinking an order at the same price keeps its place: 6 still trades before 10.
+NEW 10 SELL LIMIT 10100 15
+MODIFY 6 10100 10
+NEW 11 BUY LIMIT 10100 12
+
+# Moving an order to a price that crosses makes it trade straight away.
+NEW 12 BUY LIMIT 9950 10
+MODIFY 3 10100 20
+
+# Growing an order at the same price sends it to the back: 13 now trades before 12.
+NEW 13 BUY LIMIT 9950 5
+MODIFY 12 9950 25
+NEW 14 SELL LIMIT 9950 20
+
+# Cancel, then every request the book must refuse.
+CANCEL 12
+CANCEL 12
+NEW 15 BUY LIMIT 10000 0
+NEW 16 BUY LIMIT 0 10
+NEW 17 SELL LIMIT 10200 10
+NEW 17 SELL LIMIT 10300 10
+MODIFY 99 10000 10
+MODIFY 17 10200 0
+
+# A market order with nothing to trade against is accepted, then cancelled.
+NEW 18 SELL MARKET 30

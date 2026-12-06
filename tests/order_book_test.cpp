@@ -2,11 +2,55 @@
 
 #include "ome/order_book.hpp"
 
-using ome::AddResult;
+using ome::Event;
+using ome::EventType;
+using ome::NewOrder;
 using ome::OrderBook;
+using ome::OrderId;
+using ome::OrderType;
+using ome::Price;
+using ome::Quantity;
+using ome::RejectReason;
 using ome::Side;
 
 // Prices in these tests are in ticks: 10000 means Rs 100.00.
+
+namespace {
+
+using Events = OrderBook::Events;
+
+NewOrder limit(OrderId id, Side side, Price price, Quantity quantity) {
+    return NewOrder{id, side, OrderType::Limit, price, quantity};
+}
+
+NewOrder ioc(OrderId id, Side side, Price price, Quantity quantity) {
+    return NewOrder{id, side, OrderType::ImmediateOrCancel, price, quantity};
+}
+
+NewOrder market(OrderId id, Side side, Quantity quantity) {
+    return NewOrder{id, side, OrderType::Market, 0, quantity};
+}
+
+// Places an order and returns only the events that this one order produced.
+Events place(OrderBook& book, const NewOrder& order) {
+    Events events;
+    book.submit(order, events);
+    return events;
+}
+
+Events only(const Events& events, EventType type) {
+    Events matching;
+    for (const Event& event : events) {
+        if (event.type == type) {
+            matching.push_back(event);
+        }
+    }
+    return matching;
+}
+
+Events trades(const Events& events) { return only(events, EventType::Trade); }
+
+}  // namespace
 
 // ---- Resting orders ------------------------------------------------------
 
@@ -19,13 +63,11 @@ TEST(OrderBook, EmptyBookHasNoBestPrices) {
 
 TEST(OrderBook, OrdersThatDoNotCrossWaitInTheBook) {
     OrderBook book;
-    const AddResult buy = book.add_limit_order(1, Side::Buy, 10000, 50);
-    const AddResult sell = book.add_limit_order(2, Side::Sell, 10100, 30);
+    const Events buy = place(book, limit(1, Side::Buy, 10000, 50));
+    const Events sell = place(book, limit(2, Side::Sell, 10100, 30));
 
-    EXPECT_TRUE(buy.accepted);
-    EXPECT_TRUE(sell.accepted);
-    EXPECT_TRUE(buy.trades.empty());
-    EXPECT_TRUE(sell.trades.empty());
+    EXPECT_TRUE(trades(buy).empty());
+    EXPECT_TRUE(trades(sell).empty());
 
     ASSERT_TRUE(book.best_bid().has_value());
     ASSERT_TRUE(book.best_ask().has_value());
@@ -38,12 +80,12 @@ TEST(OrderBook, OrdersThatDoNotCrossWaitInTheBook) {
 
 TEST(OrderBook, BestBidIsHighestAndBestAskIsLowest) {
     OrderBook book;
-    book.add_limit_order(1, Side::Buy, 9900, 10);
-    book.add_limit_order(2, Side::Buy, 10000, 10);
-    book.add_limit_order(3, Side::Buy, 9950, 10);
-    book.add_limit_order(4, Side::Sell, 10200, 10);
-    book.add_limit_order(5, Side::Sell, 10100, 10);
-    book.add_limit_order(6, Side::Sell, 10150, 10);
+    place(book, limit(1, Side::Buy, 9900, 10));
+    place(book, limit(2, Side::Buy, 10000, 10));
+    place(book, limit(3, Side::Buy, 9950, 10));
+    place(book, limit(4, Side::Sell, 10200, 10));
+    place(book, limit(5, Side::Sell, 10100, 10));
+    place(book, limit(6, Side::Sell, 10150, 10));
 
     EXPECT_EQ(*book.best_bid(), 10000);
     EXPECT_EQ(*book.best_ask(), 10100);
@@ -53,14 +95,14 @@ TEST(OrderBook, BestBidIsHighestAndBestAskIsLowest) {
 
 TEST(OrderBook, EqualQuantitiesFillCompletely) {
     OrderBook book;
-    book.add_limit_order(1, Side::Sell, 10000, 50);
-    const AddResult result = book.add_limit_order(2, Side::Buy, 10000, 50);
+    place(book, limit(1, Side::Sell, 10000, 50));
+    const Events fills = trades(place(book, limit(2, Side::Buy, 10000, 50)));
 
-    ASSERT_EQ(result.trades.size(), 1u);
-    EXPECT_EQ(result.trades[0].resting_id, 1u);
-    EXPECT_EQ(result.trades[0].incoming_id, 2u);
-    EXPECT_EQ(result.trades[0].price, 10000);
-    EXPECT_EQ(result.trades[0].quantity, 50u);
+    ASSERT_EQ(fills.size(), 1u);
+    EXPECT_EQ(fills[0].resting_id, 1u);
+    EXPECT_EQ(fills[0].order_id, 2u);
+    EXPECT_EQ(fills[0].price, 10000);
+    EXPECT_EQ(fills[0].quantity, 50u);
 
     EXPECT_EQ(book.order_count(), 0u);
     EXPECT_FALSE(book.best_bid().has_value());
@@ -69,11 +111,11 @@ TEST(OrderBook, EqualQuantitiesFillCompletely) {
 
 TEST(OrderBook, LargerIncomingOrderRestsItsRemainder) {
     OrderBook book;
-    book.add_limit_order(1, Side::Sell, 10000, 30);
-    const AddResult result = book.add_limit_order(2, Side::Buy, 10000, 50);
+    place(book, limit(1, Side::Sell, 10000, 30));
+    const Events fills = trades(place(book, limit(2, Side::Buy, 10000, 50)));
 
-    ASSERT_EQ(result.trades.size(), 1u);
-    EXPECT_EQ(result.trades[0].quantity, 30u);
+    ASSERT_EQ(fills.size(), 1u);
+    EXPECT_EQ(fills[0].quantity, 30u);
 
     // The seller is gone; the buyer's last 20 now wait as a bid.
     EXPECT_FALSE(book.best_ask().has_value());
@@ -84,11 +126,11 @@ TEST(OrderBook, LargerIncomingOrderRestsItsRemainder) {
 
 TEST(OrderBook, SmallerIncomingOrderLeavesRestingRemainder) {
     OrderBook book;
-    book.add_limit_order(1, Side::Sell, 10000, 50);
-    const AddResult result = book.add_limit_order(2, Side::Buy, 10000, 20);
+    place(book, limit(1, Side::Sell, 10000, 50));
+    const Events fills = trades(place(book, limit(2, Side::Buy, 10000, 20)));
 
-    ASSERT_EQ(result.trades.size(), 1u);
-    EXPECT_EQ(result.trades[0].quantity, 20u);
+    ASSERT_EQ(fills.size(), 1u);
+    EXPECT_EQ(fills[0].quantity, 20u);
 
     EXPECT_TRUE(book.contains(1));
     EXPECT_FALSE(book.contains(2));
@@ -97,31 +139,31 @@ TEST(OrderBook, SmallerIncomingOrderLeavesRestingRemainder) {
 
 TEST(OrderBook, TradeHappensAtTheRestingOrdersPrice) {
     OrderBook book;
-    book.add_limit_order(1, Side::Sell, 10000, 10);
+    place(book, limit(1, Side::Sell, 10000, 10));
     // The buyer was willing to pay 105 but the seller only asked 100.
-    const AddResult result = book.add_limit_order(2, Side::Buy, 10500, 10);
+    const Events fills = trades(place(book, limit(2, Side::Buy, 10500, 10)));
 
-    ASSERT_EQ(result.trades.size(), 1u);
-    EXPECT_EQ(result.trades[0].price, 10000);
+    ASSERT_EQ(fills.size(), 1u);
+    EXPECT_EQ(fills[0].price, 10000);
 }
 
 // ---- Price priority ------------------------------------------------------
 
 TEST(OrderBook, BuySweepsAskLevelsCheapestFirst) {
     OrderBook book;
-    book.add_limit_order(1, Side::Sell, 10200, 10);
-    book.add_limit_order(2, Side::Sell, 10000, 10);
-    book.add_limit_order(3, Side::Sell, 10100, 10);
+    place(book, limit(1, Side::Sell, 10200, 10));
+    place(book, limit(2, Side::Sell, 10000, 10));
+    place(book, limit(3, Side::Sell, 10100, 10));
 
-    const AddResult result = book.add_limit_order(4, Side::Buy, 10100, 25);
+    const Events fills = trades(place(book, limit(4, Side::Buy, 10100, 25)));
 
-    ASSERT_EQ(result.trades.size(), 2u);
-    EXPECT_EQ(result.trades[0].resting_id, 2u);
-    EXPECT_EQ(result.trades[0].price, 10000);
-    EXPECT_EQ(result.trades[0].quantity, 10u);
-    EXPECT_EQ(result.trades[1].resting_id, 3u);
-    EXPECT_EQ(result.trades[1].price, 10100);
-    EXPECT_EQ(result.trades[1].quantity, 10u);
+    ASSERT_EQ(fills.size(), 2u);
+    EXPECT_EQ(fills[0].resting_id, 2u);
+    EXPECT_EQ(fills[0].price, 10000);
+    EXPECT_EQ(fills[0].quantity, 10u);
+    EXPECT_EQ(fills[1].resting_id, 3u);
+    EXPECT_EQ(fills[1].price, 10100);
+    EXPECT_EQ(fills[1].quantity, 10u);
 
     // 102 was above the buyer's limit, so it is untouched and the buyer's
     // last 5 wait as the new best bid.
@@ -132,18 +174,18 @@ TEST(OrderBook, BuySweepsAskLevelsCheapestFirst) {
 
 TEST(OrderBook, SellSweepsBidLevelsHighestFirst) {
     OrderBook book;
-    book.add_limit_order(1, Side::Buy, 9900, 10);
-    book.add_limit_order(2, Side::Buy, 10000, 10);
+    place(book, limit(1, Side::Buy, 9900, 10));
+    place(book, limit(2, Side::Buy, 10000, 10));
 
-    const AddResult result = book.add_limit_order(3, Side::Sell, 9900, 15);
+    const Events fills = trades(place(book, limit(3, Side::Sell, 9900, 15)));
 
-    ASSERT_EQ(result.trades.size(), 2u);
-    EXPECT_EQ(result.trades[0].resting_id, 2u);
-    EXPECT_EQ(result.trades[0].price, 10000);
-    EXPECT_EQ(result.trades[0].quantity, 10u);
-    EXPECT_EQ(result.trades[1].resting_id, 1u);
-    EXPECT_EQ(result.trades[1].price, 9900);
-    EXPECT_EQ(result.trades[1].quantity, 5u);
+    ASSERT_EQ(fills.size(), 2u);
+    EXPECT_EQ(fills[0].resting_id, 2u);
+    EXPECT_EQ(fills[0].price, 10000);
+    EXPECT_EQ(fills[0].quantity, 10u);
+    EXPECT_EQ(fills[1].resting_id, 1u);
+    EXPECT_EQ(fills[1].price, 9900);
+    EXPECT_EQ(fills[1].quantity, 5u);
 
     EXPECT_EQ(book.volume_at(Side::Buy, 9900), 5u);
     EXPECT_FALSE(book.best_ask().has_value());
@@ -153,16 +195,16 @@ TEST(OrderBook, SellSweepsBidLevelsHighestFirst) {
 
 TEST(OrderBook, SamePriceFillsEarliestOrderFirst) {
     OrderBook book;
-    book.add_limit_order(1, Side::Sell, 10000, 10);  // arrived first
-    book.add_limit_order(2, Side::Sell, 10000, 10);  // arrived second
+    place(book, limit(1, Side::Sell, 10000, 10));  // arrived first
+    place(book, limit(2, Side::Sell, 10000, 10));  // arrived second
 
-    const AddResult result = book.add_limit_order(3, Side::Buy, 10000, 15);
+    const Events fills = trades(place(book, limit(3, Side::Buy, 10000, 15)));
 
-    ASSERT_EQ(result.trades.size(), 2u);
-    EXPECT_EQ(result.trades[0].resting_id, 1u);
-    EXPECT_EQ(result.trades[0].quantity, 10u);
-    EXPECT_EQ(result.trades[1].resting_id, 2u);
-    EXPECT_EQ(result.trades[1].quantity, 5u);
+    ASSERT_EQ(fills.size(), 2u);
+    EXPECT_EQ(fills[0].resting_id, 1u);
+    EXPECT_EQ(fills[0].quantity, 10u);
+    EXPECT_EQ(fills[1].resting_id, 2u);
+    EXPECT_EQ(fills[1].quantity, 5u);
 
     EXPECT_FALSE(book.contains(1));
     EXPECT_TRUE(book.contains(2));
@@ -171,20 +213,20 @@ TEST(OrderBook, SamePriceFillsEarliestOrderFirst) {
 
 TEST(OrderBook, WorkedExampleFromTheReadme) {
     OrderBook book;
-    book.add_limit_order(1, Side::Buy, 10000, 50);
-    book.add_limit_order(2, Side::Buy, 10000, 30);
-    book.add_limit_order(3, Side::Buy, 9950, 40);
-    book.add_limit_order(4, Side::Sell, 10050, 40);
-    book.add_limit_order(5, Side::Sell, 10050, 25);
-    book.add_limit_order(6, Side::Sell, 10100, 60);
+    place(book, limit(1, Side::Buy, 10000, 50));
+    place(book, limit(2, Side::Buy, 10000, 30));
+    place(book, limit(3, Side::Buy, 9950, 40));
+    place(book, limit(4, Side::Sell, 10050, 40));
+    place(book, limit(5, Side::Sell, 10050, 25));
+    place(book, limit(6, Side::Sell, 10100, 60));
 
-    const AddResult result = book.add_limit_order(7, Side::Buy, 10050, 60);
+    const Events fills = trades(place(book, limit(7, Side::Buy, 10050, 60)));
 
-    ASSERT_EQ(result.trades.size(), 2u);
-    EXPECT_EQ(result.trades[0].resting_id, 4u);
-    EXPECT_EQ(result.trades[0].quantity, 40u);
-    EXPECT_EQ(result.trades[1].resting_id, 5u);
-    EXPECT_EQ(result.trades[1].quantity, 20u);
+    ASSERT_EQ(fills.size(), 2u);
+    EXPECT_EQ(fills[0].resting_id, 4u);
+    EXPECT_EQ(fills[0].quantity, 40u);
+    EXPECT_EQ(fills[1].resting_id, 5u);
+    EXPECT_EQ(fills[1].quantity, 20u);
 
     EXPECT_FALSE(book.contains(7));  // fully filled, nothing left to rest
     EXPECT_EQ(book.volume_at(Side::Sell, 10050), 5u);
@@ -192,76 +234,358 @@ TEST(OrderBook, WorkedExampleFromTheReadme) {
     EXPECT_EQ(*book.best_ask(), 10050);
 }
 
+// ---- Market orders -------------------------------------------------------
+
+TEST(MarketOrder, TakesEveryPriceLevelUntilFilled) {
+    OrderBook book;
+    place(book, limit(1, Side::Sell, 10000, 10));
+    place(book, limit(2, Side::Sell, 10500, 10));
+    place(book, limit(3, Side::Sell, 12000, 10));
+
+    const Events events = place(book, market(4, Side::Buy, 25));
+    const Events fills = trades(events);
+
+    ASSERT_EQ(fills.size(), 3u);
+    EXPECT_EQ(fills[0].price, 10000);
+    EXPECT_EQ(fills[1].price, 10500);
+    EXPECT_EQ(fills[2].price, 12000);
+    EXPECT_EQ(fills[2].quantity, 5u);
+
+    EXPECT_TRUE(only(events, EventType::Cancelled).empty());  // fully filled
+    EXPECT_EQ(book.volume_at(Side::Sell, 12000), 5u);
+}
+
+TEST(MarketOrder, UnfilledRemainderIsCancelledNotRested) {
+    OrderBook book;
+    place(book, limit(1, Side::Buy, 10000, 10));
+
+    const Events events = place(book, market(2, Side::Sell, 30));
+
+    ASSERT_EQ(trades(events).size(), 1u);
+    const Events cancels = only(events, EventType::Cancelled);
+    ASSERT_EQ(cancels.size(), 1u);
+    EXPECT_EQ(cancels[0].order_id, 2u);
+    EXPECT_EQ(cancels[0].quantity, 20u);
+
+    EXPECT_FALSE(book.contains(2));
+    EXPECT_EQ(book.order_count(), 0u);
+}
+
+TEST(MarketOrder, OnEmptyBookIsAcceptedThenCancelled) {
+    OrderBook book;
+    const Events events = place(book, market(1, Side::Buy, 10));
+
+    ASSERT_EQ(events.size(), 2u);
+    EXPECT_TRUE(events[0].type == EventType::Accepted);
+    EXPECT_TRUE(events[1].type == EventType::Cancelled);
+    EXPECT_EQ(events[1].quantity, 10u);
+    EXPECT_EQ(book.order_count(), 0u);
+}
+
+TEST(MarketOrder, IgnoresItsPriceField) {
+    OrderBook book;
+    place(book, limit(1, Side::Sell, 10000, 10));
+
+    // A nonsense price on a market order is neither rejected nor used.
+    Events events;
+    EXPECT_TRUE(book.submit(NewOrder{2, Side::Buy, OrderType::Market, -5, 10}, events));
+    ASSERT_EQ(trades(events).size(), 1u);
+    EXPECT_EQ(trades(events)[0].price, 10000);
+}
+
+// ---- Immediate-or-cancel -------------------------------------------------
+
+TEST(ImmediateOrCancel, FillsWhatItCanAndCancelsTheRest) {
+    OrderBook book;
+    place(book, limit(1, Side::Sell, 10000, 10));
+
+    const Events events = place(book, ioc(2, Side::Buy, 10000, 25));
+
+    ASSERT_EQ(trades(events).size(), 1u);
+    EXPECT_EQ(trades(events)[0].quantity, 10u);
+    const Events cancels = only(events, EventType::Cancelled);
+    ASSERT_EQ(cancels.size(), 1u);
+    EXPECT_EQ(cancels[0].quantity, 15u);
+
+    EXPECT_FALSE(book.contains(2));
+    EXPECT_FALSE(book.best_bid().has_value());
+}
+
+TEST(ImmediateOrCancel, RespectsItsLimitPrice) {
+    OrderBook book;
+    place(book, limit(1, Side::Sell, 10000, 10));
+    place(book, limit(2, Side::Sell, 10100, 10));
+
+    // Willing to pay at most 100.00, so the 101.00 seller is left alone.
+    const Events events = place(book, ioc(3, Side::Buy, 10000, 20));
+
+    ASSERT_EQ(trades(events).size(), 1u);
+    EXPECT_EQ(trades(events)[0].resting_id, 1u);
+    EXPECT_EQ(book.volume_at(Side::Sell, 10100), 10u);
+}
+
+TEST(ImmediateOrCancel, WithNothingToTradeIsCancelledInFull) {
+    OrderBook book;
+    place(book, limit(1, Side::Sell, 10100, 10));
+
+    const Events events = place(book, ioc(2, Side::Buy, 10000, 10));
+
+    EXPECT_TRUE(trades(events).empty());
+    ASSERT_EQ(only(events, EventType::Cancelled).size(), 1u);
+    EXPECT_EQ(only(events, EventType::Cancelled)[0].quantity, 10u);
+    EXPECT_EQ(book.order_count(), 1u);  // only the original seller
+}
+
+TEST(ImmediateOrCancel, FullyFilledProducesNoCancel) {
+    OrderBook book;
+    place(book, limit(1, Side::Sell, 10000, 10));
+
+    const Events events = place(book, ioc(2, Side::Buy, 10000, 10));
+
+    EXPECT_EQ(trades(events).size(), 1u);
+    EXPECT_TRUE(only(events, EventType::Cancelled).empty());
+}
+
 // ---- Cancel --------------------------------------------------------------
 
-TEST(OrderBook, CancelRemovesAWaitingOrder) {
+TEST(Cancel, RemovesAWaitingOrderAndReportsItsUnfilledQuantity) {
     OrderBook book;
-    book.add_limit_order(1, Side::Buy, 10000, 50);
+    place(book, limit(1, Side::Buy, 10000, 50));
+    place(book, limit(2, Side::Sell, 10000, 20));  // order 1 now has 30 left
 
-    EXPECT_TRUE(book.cancel(1));
+    Events events;
+    EXPECT_TRUE(book.cancel(1, events));
+
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_TRUE(events[0].type == EventType::Cancelled);
+    EXPECT_EQ(events[0].order_id, 1u);
+    EXPECT_EQ(events[0].quantity, 30u);
+
     EXPECT_FALSE(book.contains(1));
     EXPECT_FALSE(book.best_bid().has_value());
     EXPECT_EQ(book.volume_at(Side::Buy, 10000), 0u);
 }
 
-TEST(OrderBook, CancelOfUnknownOrFilledOrderFails) {
+TEST(Cancel, OfUnknownOrFilledOrderIsRejected) {
     OrderBook book;
-    EXPECT_FALSE(book.cancel(42));
+    Events events;
+    EXPECT_FALSE(book.cancel(42, events));
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_TRUE(events[0].type == EventType::Rejected);
+    EXPECT_TRUE(events[0].reason == RejectReason::UnknownOrder);
 
-    book.add_limit_order(1, Side::Sell, 10000, 10);
-    book.add_limit_order(2, Side::Buy, 10000, 10);  // fills order 1 completely
-    EXPECT_FALSE(book.cancel(1));
+    place(book, limit(1, Side::Sell, 10000, 10));
+    place(book, limit(2, Side::Buy, 10000, 10));  // fills order 1 completely
+    EXPECT_FALSE(book.cancel(1, events));
 
-    book.add_limit_order(3, Side::Buy, 9900, 10);
-    EXPECT_TRUE(book.cancel(3));
-    EXPECT_FALSE(book.cancel(3));  // cannot cancel twice
+    place(book, limit(3, Side::Buy, 9900, 10));
+    EXPECT_TRUE(book.cancel(3, events));
+    EXPECT_FALSE(book.cancel(3, events));  // cannot cancel twice
 }
 
-TEST(OrderBook, CancelledOrderDoesNotTrade) {
+TEST(Cancel, CancelledOrderDoesNotTrade) {
     OrderBook book;
-    book.add_limit_order(1, Side::Sell, 10000, 10);
-    book.cancel(1);
+    Events events;
+    place(book, limit(1, Side::Sell, 10000, 10));
+    book.cancel(1, events);
 
-    const AddResult result = book.add_limit_order(2, Side::Buy, 10000, 10);
-    EXPECT_TRUE(result.trades.empty());
+    EXPECT_TRUE(trades(place(book, limit(2, Side::Buy, 10000, 10))).empty());
     EXPECT_EQ(book.volume_at(Side::Buy, 10000), 10u);
 }
 
-TEST(OrderBook, CancelInMiddleOfQueueKeepsOthersInOrder) {
+TEST(Cancel, InMiddleOfQueueKeepsOthersInOrder) {
     OrderBook book;
-    book.add_limit_order(1, Side::Sell, 10000, 10);
-    book.add_limit_order(2, Side::Sell, 10000, 10);
-    book.add_limit_order(3, Side::Sell, 10000, 10);
-    EXPECT_TRUE(book.cancel(2));
+    Events events;
+    place(book, limit(1, Side::Sell, 10000, 10));
+    place(book, limit(2, Side::Sell, 10000, 10));
+    place(book, limit(3, Side::Sell, 10000, 10));
+    EXPECT_TRUE(book.cancel(2, events));
 
-    const AddResult result = book.add_limit_order(4, Side::Buy, 10000, 20);
+    const Events fills = trades(place(book, limit(4, Side::Buy, 10000, 20)));
 
-    ASSERT_EQ(result.trades.size(), 2u);
-    EXPECT_EQ(result.trades[0].resting_id, 1u);
-    EXPECT_EQ(result.trades[1].resting_id, 3u);
+    ASSERT_EQ(fills.size(), 2u);
+    EXPECT_EQ(fills[0].resting_id, 1u);
+    EXPECT_EQ(fills[1].resting_id, 3u);
     EXPECT_EQ(book.order_count(), 0u);
 }
 
-// ---- Rejected orders -----------------------------------------------------
+// ---- Modify --------------------------------------------------------------
 
-TEST(OrderBook, RejectsZeroQuantity) {
+TEST(Modify, ReducingQuantityKeepsQueuePosition) {
     OrderBook book;
-    const AddResult result = book.add_limit_order(1, Side::Buy, 10000, 0);
+    Events events;
+    place(book, limit(1, Side::Sell, 10000, 30));  // first in the queue
+    place(book, limit(2, Side::Sell, 10000, 30));
 
-    EXPECT_FALSE(result.accepted);
+    EXPECT_TRUE(book.modify(1, 10000, 10, events));
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_TRUE(events[0].type == EventType::Modified);
+    EXPECT_EQ(events[0].quantity, 10u);
+    EXPECT_EQ(book.volume_at(Side::Sell, 10000), 40u);
+
+    // Order 1 is still first, so it fills before order 2.
+    const Events fills = trades(place(book, limit(3, Side::Buy, 10000, 15)));
+    ASSERT_EQ(fills.size(), 2u);
+    EXPECT_EQ(fills[0].resting_id, 1u);
+    EXPECT_EQ(fills[0].quantity, 10u);
+    EXPECT_EQ(fills[1].resting_id, 2u);
+    EXPECT_EQ(fills[1].quantity, 5u);
+}
+
+TEST(Modify, IncreasingQuantityMovesToBackOfQueue) {
+    OrderBook book;
+    Events events;
+    place(book, limit(1, Side::Sell, 10000, 10));  // first in the queue
+    place(book, limit(2, Side::Sell, 10000, 10));
+
+    EXPECT_TRUE(book.modify(1, 10000, 20, events));
+    EXPECT_EQ(book.volume_at(Side::Sell, 10000), 30u);
+
+    // Order 1 asked for more, so order 2 is now ahead of it.
+    const Events fills = trades(place(book, limit(3, Side::Buy, 10000, 15)));
+    ASSERT_EQ(fills.size(), 2u);
+    EXPECT_EQ(fills[0].resting_id, 2u);
+    EXPECT_EQ(fills[0].quantity, 10u);
+    EXPECT_EQ(fills[1].resting_id, 1u);
+    EXPECT_EQ(fills[1].quantity, 5u);
+}
+
+TEST(Modify, SamePriceAndQuantityKeepsQueuePosition) {
+    OrderBook book;
+    Events events;
+    place(book, limit(1, Side::Sell, 10000, 10));
+    place(book, limit(2, Side::Sell, 10000, 10));
+
+    EXPECT_TRUE(book.modify(1, 10000, 10, events));
+
+    const Events fills = trades(place(book, limit(3, Side::Buy, 10000, 10)));
+    ASSERT_EQ(fills.size(), 1u);
+    EXPECT_EQ(fills[0].resting_id, 1u);
+}
+
+TEST(Modify, ChangingPriceMovesTheOrderToTheNewLevel) {
+    OrderBook book;
+    Events events;
+    place(book, limit(1, Side::Buy, 10000, 10));
+    place(book, limit(2, Side::Buy, 9900, 10));  // already waiting at 99.00
+
+    EXPECT_TRUE(book.modify(1, 9900, 10, events));
+
+    EXPECT_EQ(book.volume_at(Side::Buy, 10000), 0u);
+    EXPECT_EQ(book.volume_at(Side::Buy, 9900), 20u);
+    EXPECT_EQ(*book.best_bid(), 9900);
+    EXPECT_EQ(book.order_count(), 2u);
+
+    // Order 1 joined the 99.00 level after order 2, so order 2 fills first.
+    const Events fills = trades(place(book, limit(3, Side::Sell, 9900, 10)));
+    ASSERT_EQ(fills.size(), 1u);
+    EXPECT_EQ(fills[0].resting_id, 2u);
+}
+
+TEST(Modify, ToACrossingPriceTradesImmediately) {
+    OrderBook book;
+    place(book, limit(1, Side::Buy, 9900, 10));
+    place(book, limit(2, Side::Sell, 10000, 6));
+
+    Events events;
+    EXPECT_TRUE(book.modify(1, 10000, 10, events));
+
+    ASSERT_EQ(events.size(), 2u);
+    EXPECT_TRUE(events[0].type == EventType::Modified);
+    EXPECT_TRUE(events[1].type == EventType::Trade);
+    EXPECT_EQ(events[1].order_id, 1u);
+    EXPECT_EQ(events[1].resting_id, 2u);
+    EXPECT_EQ(events[1].quantity, 6u);
+
+    // The 4 that did not trade wait at the new price.
+    EXPECT_TRUE(book.contains(1));
+    EXPECT_EQ(book.volume_at(Side::Buy, 10000), 4u);
+    EXPECT_FALSE(book.best_ask().has_value());
+}
+
+TEST(Modify, IsRejectedForBadRequests) {
+    OrderBook book;
+    place(book, limit(1, Side::Buy, 10000, 10));
+    Events events;
+
+    EXPECT_FALSE(book.modify(99, 10000, 10, events));
+    EXPECT_FALSE(book.modify(1, 10000, 0, events));
+    EXPECT_FALSE(book.modify(1, 0, 10, events));
+
+    ASSERT_EQ(events.size(), 3u);
+    EXPECT_TRUE(events[0].reason == RejectReason::UnknownOrder);
+    EXPECT_TRUE(events[1].reason == RejectReason::ZeroQuantity);
+    EXPECT_TRUE(events[2].reason == RejectReason::InvalidPrice);
+
+    // The order is untouched by the failed attempts.
+    EXPECT_EQ(book.volume_at(Side::Buy, 10000), 10u);
+}
+
+// ---- Rejected orders and the event record --------------------------------
+
+TEST(Events, AcceptedEventCarriesTheOrderDetails) {
+    OrderBook book;
+    Events events;
+    EXPECT_TRUE(book.submit(limit(7, Side::Sell, 10100, 25), events));
+
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_TRUE(events[0].type == EventType::Accepted);
+    EXPECT_TRUE(events[0].side == Side::Sell);
+    EXPECT_EQ(events[0].order_id, 7u);
+    EXPECT_EQ(events[0].price, 10100);
+    EXPECT_EQ(events[0].quantity, 25u);
+}
+
+TEST(Events, RejectsZeroQuantity) {
+    OrderBook book;
+    Events events;
+    EXPECT_FALSE(book.submit(limit(1, Side::Buy, 10000, 0), events));
+
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_TRUE(events[0].type == EventType::Rejected);
+    EXPECT_TRUE(events[0].reason == RejectReason::ZeroQuantity);
     EXPECT_EQ(book.order_count(), 0u);
 }
 
-TEST(OrderBook, RejectsDuplicateIdWithoutTouchingTheBook) {
+TEST(Events, RejectsLimitPriceOfZeroOrLess) {
     OrderBook book;
-    book.add_limit_order(1, Side::Buy, 10000, 50);
-    book.add_limit_order(2, Side::Sell, 10100, 50);
+    Events events;
+    EXPECT_FALSE(book.submit(limit(1, Side::Buy, 0, 10), events));
+    EXPECT_FALSE(book.submit(ioc(2, Side::Sell, -100, 10), events));
+
+    ASSERT_EQ(events.size(), 2u);
+    EXPECT_TRUE(events[0].reason == RejectReason::InvalidPrice);
+    EXPECT_TRUE(events[1].reason == RejectReason::InvalidPrice);
+    EXPECT_EQ(book.order_count(), 0u);
+}
+
+TEST(Events, RejectsDuplicateIdWithoutTouchingTheBook) {
+    OrderBook book;
+    place(book, limit(1, Side::Buy, 10000, 50));
+    place(book, limit(2, Side::Sell, 10100, 50));
 
     // Same ID as the waiting bid, at a price that would otherwise trade.
-    const AddResult result = book.add_limit_order(1, Side::Buy, 10100, 10);
+    Events events;
+    EXPECT_FALSE(book.submit(limit(1, Side::Buy, 10100, 10), events));
 
-    EXPECT_FALSE(result.accepted);
-    EXPECT_TRUE(result.trades.empty());
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_TRUE(events[0].reason == RejectReason::DuplicateId);
     EXPECT_EQ(book.volume_at(Side::Buy, 10000), 50u);
     EXPECT_EQ(book.volume_at(Side::Sell, 10100), 50u);
+}
+
+TEST(Events, AreAppendedInTheOrderTheyHappen) {
+    OrderBook book;
+    Events events;  // one list shared by every call; the book never clears it
+
+    book.submit(limit(1, Side::Sell, 10000, 10), events);
+    book.submit(ioc(2, Side::Buy, 10000, 15), events);
+    book.cancel(99, events);
+
+    ASSERT_EQ(events.size(), 5u);
+    EXPECT_TRUE(events[0].type == EventType::Accepted);   // order 1
+    EXPECT_TRUE(events[1].type == EventType::Accepted);   // order 2
+    EXPECT_TRUE(events[2].type == EventType::Trade);      // 2 fills against 1
+    EXPECT_TRUE(events[3].type == EventType::Cancelled);  // rest of 2
+    EXPECT_TRUE(events[4].type == EventType::Rejected);   // unknown cancel
 }

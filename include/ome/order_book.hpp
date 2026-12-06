@@ -12,27 +12,36 @@
 
 namespace ome {
 
-// What happened when an order was submitted.
-struct AddResult {
-    bool accepted = false;      // false: zero quantity, or the ID is already in the book
-    std::vector<Trade> trades;  // fills, in the order they happened
-};
-
 // A limit order book for one instrument, matched by price-time priority:
 //   1. the best price trades first (highest bid, lowest ask);
 //   2. at the same price, the order that arrived first trades first.
 //
+// Every operation appends what happened to an Events list supplied by the
+// caller, and also returns true if the request was accepted. The caller owns
+// the list so it can be reused between calls without allocating each time.
+//
 // Not thread-safe. It is meant to be owned by a single matching thread.
 class OrderBook {
 public:
-    // Submit a limit order: "buy/sell up to `quantity` at `price` or better".
-    // It first trades against the opposite side for as long as prices cross.
-    // Whatever is left over then waits in the book.
-    AddResult add_limit_order(OrderId id, Side side, Price price, Quantity quantity);
+    using Events = std::vector<Event>;
 
-    // Remove a waiting order. Returns false if no such order is in the book
-    // (never existed, already fully filled, or already cancelled).
-    bool cancel(OrderId id);
+    // Place an order. Emits Accepted, then one Trade per fill. A Limit order's
+    // unfilled remainder waits in the book. An ImmediateOrCancel or Market
+    // order's remainder is cancelled (one Cancelled event).
+    // Rejected for: zero quantity, a limit price of zero or less, or an ID
+    // that is already waiting in the book.
+    bool submit(const NewOrder& order, Events& out);
+
+    // Remove a waiting order. Rejected if no such order is in the book.
+    bool cancel(OrderId id, Events& out);
+
+    // Change a waiting order's price and/or unfilled quantity.
+    //   - Same price and a smaller (or equal) quantity: the order keeps its
+    //     place in the queue.
+    //   - New price or a larger quantity: the order moves to the back of the
+    //     queue at its new price, and trades at once if that price crosses.
+    // Rejected for an unknown order, zero quantity, or a price of zero or less.
+    bool modify(OrderId id, Price new_price, Quantity new_quantity, Events& out);
 
     // Highest price any buyer is waiting at. Empty if there are no bids.
     std::optional<Price> best_bid() const;
@@ -65,21 +74,28 @@ private:
         Price price;
         Level::iterator position;
     };
+    using Index = std::unordered_map<OrderId, Locator>;
+
+    // Match `incoming`, then rest or cancel whatever is left, by order type.
+    void execute(Order& incoming, OrderType type, Events& out);
 
     // Trade `incoming` against `opposite` while `crosses(best price)` holds.
     template <typename Levels, typename Crosses>
-    void match(Order& incoming, Levels& opposite, Crosses crosses, std::vector<Trade>& trades);
+    void match(Order& incoming, Levels& opposite, Crosses crosses, Events& out);
 
     // Put the unfilled remainder of an order at the back of its price level.
     template <typename Levels>
     void rest(const Order& order, Levels& own_side);
+
+    // Take a waiting order out of its price level and out of the index.
+    void remove(Index::iterator entry);
 
     template <typename Levels>
     void erase_from(Levels& side, const Locator& where);
 
     BidLevels bids_;
     AskLevels asks_;
-    std::unordered_map<OrderId, Locator> index_;
+    Index index_;
 };
 
 }  // namespace ome
