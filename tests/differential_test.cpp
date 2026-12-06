@@ -170,9 +170,8 @@ private:
                 continue;
             }
             if (type != OrderType::Market) {
-                const bool price_ok = (incoming.side == Side::Buy)
-                                          ? order->price <= incoming.price
-                                          : order->price >= incoming.price;
+                const bool price_ok = (incoming.side == Side::Buy) ? order->price <= incoming.price
+                                                                   : order->price >= incoming.price;
                 if (!price_ok) {
                     continue;
                 }
@@ -199,8 +198,8 @@ private:
     }
 
     static Event about(EventType type, const WaitingOrder& order) {
-        return Event{type, RejectReason::None, order.side, order.id, 0, order.price,
-                     order.quantity};
+        return Event{type, RejectReason::None, order.side,    order.id,
+                     0,    order.price,        order.quantity};
     }
 
     static bool reject(OrderId id, RejectReason reason, Events& out) {
@@ -233,11 +232,12 @@ public:
             return new_order(OrderType::Market);
         }
         if (roll < 82) {
-            return Command{CommandType::Cancel, existing_or_unknown_id(), Side::Buy,
-                           OrderType::Limit, 0, 0};
+            return Command{
+                CommandType::Cancel, existing_or_unknown_id(), Side::Buy, OrderType::Limit, 0, 0};
         }
-        return Command{CommandType::Modify, existing_or_unknown_id(), Side::Buy,
-                       OrderType::Limit, price(), quantity()};
+        return Command{
+            CommandType::Modify, existing_or_unknown_id(), Side::Buy, OrderType::Limit, price(),
+            quantity()};
     }
 
 private:

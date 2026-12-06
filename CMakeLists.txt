@@ -12,6 +12,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(OME_BUILD_TESTS "Build the unit tests (downloads GoogleTest)" ON)
+option(OME_BUILD_BENCH "Build the benchmark program" ON)
 option(OME_SANITIZE "Enable AddressSanitizer + UBSan (GCC/Clang only)" OFF)
 
 # Strict warnings for our own code.
@@ -47,6 +48,21 @@ add_executable(ome_replay src/replay_main.cpp)
 target_link_libraries(ome_replay PRIVATE ome)
 ome_enable_warnings(ome_replay)
 
+# ---- Benchmark ---------------------------------------------------------
+# ome_workload generates realistic order streams. It is a separate library so
+# the tests can check the generator as well.
+add_library(ome_workload bench/workload.cpp)
+target_include_directories(ome_workload PUBLIC bench)
+target_link_libraries(ome_workload PUBLIC ome)
+ome_enable_warnings(ome_workload)
+
+if(OME_BUILD_BENCH)
+  # ome_bench: measures throughput and per-command latency.
+  add_executable(ome_bench bench/benchmark.cpp)
+  target_link_libraries(ome_bench PRIVATE ome_workload)
+  ome_enable_warnings(ome_bench)
+endif()
+
 # ---- Unit tests --------------------------------------------------------
 if(OME_BUILD_TESTS)
   include(FetchContent)
@@ -63,8 +79,9 @@ if(OME_BUILD_TESTS)
     tests/order_book_test.cpp
     tests/replay_test.cpp
     tests/differential_test.cpp
+    tests/workload_test.cpp
   )
-  target_link_libraries(ome_tests PRIVATE ome GTest::gtest_main)
+  target_link_libraries(ome_tests PRIVATE ome ome_workload GTest::gtest_main)
   # Tells the replay test where to find its scenario files.
   target_compile_definitions(ome_tests PRIVATE
     OME_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data"
@@ -72,4 +89,11 @@ if(OME_BUILD_TESTS)
 
   include(GoogleTest)
   gtest_discover_tests(ome_tests)
+
+  # A tiny benchmark run, so a change that breaks ome_bench is caught by the
+  # tests. Its timings mean nothing at this size; it only has to finish.
+  if(OME_BUILD_BENCH)
+    add_test(NAME Benchmark.SmokeRun
+             COMMAND ome_bench --commands 20000 --depth 500 --runs 1)
+  endif()
 endif()

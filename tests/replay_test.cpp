@@ -1,3 +1,5 @@
+#include "ome/replay.hpp"
+
 #include <gtest/gtest.h>
 
 #include <fstream>
@@ -6,7 +8,6 @@
 #include <vector>
 
 #include "ome/order_book.hpp"
-#include "ome/replay.hpp"
 
 using ome::CommandType;
 using ome::OrderBook;
@@ -103,16 +104,16 @@ TEST(ParseCommand, RejectsMalformedLines) {
         "",
         "HELLO",
         "NEW",
-        "NEW 1 BUY LIMIT 10000",          // quantity missing
-        "NEW 1 BUY LIMIT 10000 5 extra",  // too many words
-        "NEW x BUY LIMIT 10000 5",        // ID is not a number
-        "NEW 1 HOLD LIMIT 10000 5",       // unknown side
-        "NEW 1 BUY STOP 10000 5",         // unknown order type
-        "NEW 1 BUY LIMIT 100.5 5",        // prices are whole ticks
-        "NEW 1 BUY LIMIT 10000 -5",       // quantity cannot be negative
-        "NEW 1 BUY LIMIT 10000 5x",       // trailing junk on a number
-        "NEW 1 BUY MARKET",               // quantity missing
-        "NEW 1 BUY MARKET 10000 5",       // market orders take no price
+        "NEW 1 BUY LIMIT 10000",                          // quantity missing
+        "NEW 1 BUY LIMIT 10000 5 extra",                  // too many words
+        "NEW x BUY LIMIT 10000 5",                        // ID is not a number
+        "NEW 1 HOLD LIMIT 10000 5",                       // unknown side
+        "NEW 1 BUY STOP 10000 5",                         // unknown order type
+        "NEW 1 BUY LIMIT 100.5 5",                        // prices are whole ticks
+        "NEW 1 BUY LIMIT 10000 -5",                       // quantity cannot be negative
+        "NEW 1 BUY LIMIT 10000 5x",                       // trailing junk on a number
+        "NEW 1 BUY MARKET",                               // quantity missing
+        "NEW 1 BUY MARKET 10000 5",                       // market orders take no price
         "NEW 99999999999999999999999 BUY LIMIT 10000 5",  // ID too large
         "CANCEL",
         "CANCEL 1 2",

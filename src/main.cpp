@@ -65,8 +65,8 @@ int main() {
                  book);
 
     book.submit({9, Side::Buy, OrderType::ImmediateOrCancel, 10050, 20}, events);
-    print_events("Immediate-or-cancel: buy 20 @ 100.50 (only 5 available, rest cancelled):",
-                 events, book);
+    print_events("Immediate-or-cancel: buy 20 @ 100.50 (only 5 available, rest cancelled):", events,
+                 book);
 
     book.modify(6, 10100, 10, events);
     print_events("Modify order 6 down to 10 (same price, keeps its place):", events, book);

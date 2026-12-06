@@ -1,6 +1,6 @@
-#include <gtest/gtest.h>
-
 #include "ome/order_book.hpp"
+
+#include <gtest/gtest.h>
 
 using ome::Event;
 using ome::EventType;

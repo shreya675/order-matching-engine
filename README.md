@@ -4,7 +4,7 @@ A limit order book and matching engine in C++17. It takes buy and sell orders,
 matches them by **price-time priority**, and reports everything that happens
 as a stream of events.
 
-> Status: Phase 2 of 7 complete (full order handling). See the roadmap below.
+> Status: Phase 3 of 7 (benchmarking). See the roadmap below.
 
 ## What it does today
 
@@ -17,6 +17,7 @@ as a stream of events.
 - **Time priority**: at the same price, the earliest order trades first
 - **Event stream**: every accept, reject, trade, cancel and modify is reported in order
 - **Replay tool**: run a text file of orders through the book and print the events
+- **Benchmark**: measure throughput and per-order latency on a realistic order stream
 
 ## Worked example
 
@@ -46,6 +47,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure        # all tests
 ./build/ome_demo                                  # walkthrough
 ./build/ome_replay tests/data/basic_scenario.txt  # replay a file of orders
+./build/ome_bench                                 # benchmark (takes a few seconds)
 ```
 
 The first configure downloads GoogleTest, so it needs an internet connection.
@@ -87,6 +89,56 @@ TRADE incoming=2 resting=1 price=10000 qty=10
 CANCELLED id=2 qty=5
 ```
 
+## Benchmark
+
+`ome_bench` generates a stream of orders, runs it through the book, and
+reports how fast the book handled it.
+
+```bash
+./build/ome_bench                       # 2,000,000 commands, book of about 10,000 orders
+./build/ome_bench --commands 5000000    # a longer run
+./build/ome_bench --depth 100000        # a deeper book
+./build/ome_bench --seed 7              # a different, equally repeatable, stream
+```
+
+Always benchmark a normal (Release) build. The program prints a warning if it
+was built without optimisation or with sanitizers.
+
+**What it measures**
+
+- **Throughput**: commands per second, timing the whole stream with one start
+  and one stop. Repeated five times; the median is the headline figure.
+- **Latency**: the time taken by each individual command, reported as
+  percentiles. p50 is the typical command, p99 the slowest 1 in 100, and p99.9
+  the slowest 1 in 1,000. Tail latency matters in trading systems because one
+  slow order can miss its price.
+
+The two are measured in separate passes, because timing every command adds
+two clock reads per command and would lower the throughput figure. The cost of
+those clock reads is measured and printed alongside the latencies.
+
+**What the order stream looks like**
+
+The stream is shaped like real market activity rather than uniform noise:
+
+| Command | Share | Behaviour |
+|---|---|---|
+| New limit order | about 46% | Priced away from the market, so it waits in the book |
+| Cancel | about 41% | Most waiting orders are cancelled, not traded |
+| Immediate-or-cancel | about 6% | Priced through the market, trades at once |
+| Modify | about 5% | Half change quantity, half move to a new price |
+| Market order | about 3% | Trades at once at any price |
+
+A fair value drifts up and down, quotes are placed around it, and aggressive
+orders push the book towards it, so the best price levels are emptied and
+re-created throughout the run. The number of waiting orders stays close to the
+chosen depth. Measurement starts only after the book has been filled.
+
+The same seed always produces exactly the same stream. The program also prints
+a checksum of every event produced, so two builds that print the same checksum
+are known to have behaved identically. That is how the optimised versions in
+Phase 4 are shown to be faster without being different.
+
 ## How it is tested
 
 | Test | What it checks |
@@ -94,6 +146,7 @@ CANCELLED id=2 qty=5
 | Unit tests (`order_book_test.cpp`) | One behaviour each: fills, priority, each order type, cancel, modify, rejects |
 | Replay tests (`replay_test.cpp`) | The text format, and that a scenario file produces exactly the expected event file |
 | Differential test (`differential_test.cpp`) | 100,000 random commands produce exactly the same events as a second, deliberately simple implementation |
+| Workload tests (`workload_test.cpp`) | The benchmark's order generator is repeatable and produces the mix it claims: orders trade, prices move, the book stays near its target depth |
 
 The differential test is the safety net for later phases. When the data
 structures are replaced with faster ones, it proves the behaviour is unchanged.
@@ -108,7 +161,9 @@ src/order_book.cpp             matching, resting, cancel and modify logic
 src/replay.cpp                 parsing commands, formatting events
 src/main.cpp                   ome_demo
 src/replay_main.cpp            ome_replay
-tests/                         unit, replay and differential tests
+bench/workload.hpp, .cpp       generator of realistic order streams
+bench/benchmark.cpp            ome_bench
+tests/                         unit, replay, differential and workload tests
 tests/data/                    scenario file and its expected output
 ```
 
@@ -151,7 +206,7 @@ faster structures and records the measured difference.
 - [x] Phase 0: project setup (CMake, GoogleTest, CI)
 - [x] Phase 1: basic order book (limit orders, matching, cancel)
 - [x] Phase 2: market orders, immediate-or-cancel, modify, event stream, replay
-- [ ] Phase 3: benchmark harness (throughput, latency percentiles)
+- [ ] Phase 3: benchmark harness (built; baseline results to be recorded)
 - [ ] Phase 4: optimisation (flat price array, memory pool, intrusive lists)
 - [ ] Phase 5: lock-free SPSC queue and multi-threaded pipeline
 - [ ] Phase 6: TCP gateway with a binary protocol (optional)

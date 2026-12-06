@@ -10,23 +10,23 @@ namespace ome {
 namespace {
 
 Event accepted(const Order& order) {
-    return Event{EventType::Accepted, RejectReason::None, order.side,
-                 order.id,            0,                  order.price, order.quantity};
+    return Event{EventType::Accepted, RejectReason::None, order.side, order.id, 0,
+                 order.price,         order.quantity};
 }
 
 Event trade(const Order& incoming, const Order& resting, Quantity fill) {
-    return Event{EventType::Trade, RejectReason::None, incoming.side,
-                 incoming.id,      resting.id,         resting.price, fill};
+    return Event{EventType::Trade, RejectReason::None, incoming.side, incoming.id,
+                 resting.id,       resting.price,      fill};
 }
 
 Event cancelled(const Order& order) {
-    return Event{EventType::Cancelled, RejectReason::None, order.side,
-                 order.id,             0,                  order.price, order.quantity};
+    return Event{EventType::Cancelled, RejectReason::None, order.side, order.id, 0,
+                 order.price,          order.quantity};
 }
 
 Event modified(const Order& order) {
-    return Event{EventType::Modified, RejectReason::None, order.side,
-                 order.id,            0,                  order.price, order.quantity};
+    return Event{EventType::Modified, RejectReason::None, order.side, order.id, 0,
+                 order.price,         order.quantity};
 }
 
 // Records a rejection and returns false, so callers can `return reject(...)`.
