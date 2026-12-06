@@ -1,0 +1,18 @@
+# Build output
+build/
+build-*/
+out/
+cmake-build-*/
+
+# Editors
+.vscode/
+.vs/
+.idea/
+*.swp
+
+# Compiled files
+*.o
+*.obj
+*.exe
+*.pdb
+*.ilk
