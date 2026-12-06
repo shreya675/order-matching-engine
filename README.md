@@ -4,7 +4,7 @@ A limit order book and matching engine in C++17. It takes buy and sell orders,
 matches them by **price-time priority**, and reports everything that happens
 as a stream of events.
 
-> Status: Phase 3 of 7 (benchmarking). See the roadmap below.
+> Status: Phase 3 of 7 complete (benchmarked baseline). See the roadmap below.
 
 ## What it does today
 
@@ -139,6 +139,35 @@ a checksum of every event produced, so two builds that print the same checksum
 are known to have behaved identically. That is how the optimised versions in
 Phase 4 are shown to be faster without being different.
 
+**Baseline results**
+
+These are the numbers for the simple data structures described under Design
+notes, before any optimisation. Phase 4 is measured against them.
+
+Machine: 12th Gen Intel Core i3-1220P, WSL2 (Ubuntu), GCC 15.2.0, Release
+build, single thread. Workload: the default (2,000,000 commands, about 10,000 orders
+in the book, seed 42, checksum `d0dcbb1111e1afb8`).
+
+| Throughput | Commands per second |
+|---|---|
+| Median of 5 runs | 8,813,661 |
+| Best run | 8,915,717 |
+| Worst run | 8,110,057 |
+
+| Latency (nanoseconds) | p50 | p90 | p99 | p99.9 |
+|---|---|---|---|---|
+| All commands | 136 | 197 | 318 | 596 |
+| New limit order | 120 | 162 | 279 | 582 |
+| New IOC order | 105 | 197 | 335 | 629 |
+| New market order | 109 | 199 | 333 | 541 |
+| Cancel | 157 | 200 | 278 | 577 |
+| Modify | 225 | 304 | 402 | 757 |
+
+Each latency figure includes about 21 ns spent reading the clock. The slowest
+single command in the run took 459 microseconds. Outliers of that size are
+most likely the operating system pausing the program or a slow memory
+allocation rather than the matching logic; Phase 4 investigates.
+
 ## How it is tested
 
 | Test | What it checks |
@@ -206,7 +235,7 @@ faster structures and records the measured difference.
 - [x] Phase 0: project setup (CMake, GoogleTest, CI)
 - [x] Phase 1: basic order book (limit orders, matching, cancel)
 - [x] Phase 2: market orders, immediate-or-cancel, modify, event stream, replay
-- [ ] Phase 3: benchmark harness (built; baseline results to be recorded)
+- [x] Phase 3: benchmark harness and baseline results
 - [ ] Phase 4: optimisation (flat price array, memory pool, intrusive lists)
 - [ ] Phase 5: lock-free SPSC queue and multi-threaded pipeline
 - [ ] Phase 6: TCP gateway with a binary protocol (optional)
