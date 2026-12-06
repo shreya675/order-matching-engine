@@ -108,7 +108,7 @@ template <typename Levels>
 void OrderBook::rest(const Order& order, Levels& own_side) {
     const Slot slot = pool_.allocate(order);
     append(own_side[order.price], slot);  // creates the level if it is new
-    index_[order.id] = slot;
+    index_.insert(order.id, slot);
 }
 
 void OrderBook::execute(Order& incoming, OrderType type, Events& out) {
@@ -162,19 +162,19 @@ bool OrderBook::submit(const NewOrder& request, Events& out) {
 }
 
 bool OrderBook::cancel(OrderId id, Events& out) {
-    const auto entry = index_.find(id);
-    if (entry == index_.end()) {
+    const Slot slot = index_.find(id);
+    if (slot == OrderPool::kNone) {
         return reject(id, RejectReason::UnknownOrder, out);
     }
 
-    out.push_back(cancelled(pool_[entry->second].order));
-    remove(entry);
+    out.push_back(cancelled(pool_[slot].order));
+    remove(slot);
     return true;
 }
 
 bool OrderBook::modify(OrderId id, Price new_price, Quantity new_quantity, Events& out) {
-    const auto entry = index_.find(id);
-    if (entry == index_.end()) {
+    const Slot slot = index_.find(id);
+    if (slot == OrderPool::kNone) {
         return reject(id, RejectReason::UnknownOrder, out);
     }
     if (new_quantity == 0) {
@@ -184,7 +184,7 @@ bool OrderBook::modify(OrderId id, Price new_price, Quantity new_quantity, Event
         return reject(id, RejectReason::InvalidPrice, out);
     }
 
-    Order& current = pool_[entry->second].order;
+    Order& current = pool_[slot].order;
 
     if (new_price == current.price && new_quantity <= current.quantity) {
         // Shrinking an order does not disadvantage anyone behind it, so it
@@ -198,7 +198,7 @@ bool OrderBook::modify(OrderId id, Price new_price, Quantity new_quantity, Event
     // so it is treated as cancel-and-replace: back of the queue at the new
     // price, and it may trade immediately if that price crosses.
     Order replacement{id, current.side, new_price, new_quantity};
-    remove(entry);  // `current` is gone after this line
+    remove(slot);  // `current` is gone after this line
     out.push_back(modified(replacement));
     execute(replacement, OrderType::Limit, out);
     return true;
@@ -215,16 +215,15 @@ void OrderBook::erase_from(Levels& side, Price price, Slot slot) {
     }
 }
 
-void OrderBook::remove(Index::iterator entry) {
-    const Slot slot = entry->second;
+void OrderBook::remove(Slot slot) {
     const Order& order = pool_[slot].order;
     if (order.side == Side::Buy) {
         erase_from(bids_, order.price, slot);
     } else {
         erase_from(asks_, order.price, slot);
     }
+    index_.erase(order.id);
     pool_.release(slot);
-    index_.erase(entry);
 }
 
 // ---- Queries -------------------------------------------------------------

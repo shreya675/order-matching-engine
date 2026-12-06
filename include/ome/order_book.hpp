@@ -4,9 +4,9 @@
 #include <functional>
 #include <map>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 
+#include "ome/order_index.hpp"
 #include "ome/order_pool.hpp"
 #include "ome/types.hpp"
 
@@ -55,7 +55,7 @@ public:
     // Number of orders waiting in the book.
     std::size_t order_count() const { return index_.size(); }
 
-    bool contains(OrderId id) const { return index_.count(id) != 0; }
+    bool contains(OrderId id) const { return index_.contains(id); }
 
 private:
     using Slot = OrderPool::Slot;
@@ -77,10 +77,6 @@ private:
     using BidLevels = std::map<Price, Level, std::greater<Price>>;
     using AskLevels = std::map<Price, Level>;
 
-    // Which pool slot each waiting order is in, so cancel() does not have to
-    // search. The slot's Order already records its side and price.
-    using Index = std::unordered_map<OrderId, Slot>;
-
     // Match `incoming`, then rest or cancel whatever is left, by order type.
     void execute(Order& incoming, OrderType type, Events& out);
 
@@ -93,7 +89,7 @@ private:
     void rest(const Order& order, Levels& own_side);
 
     // Take a waiting order out of its price level, the index and the pool.
-    void remove(Index::iterator entry);
+    void remove(Slot slot);
 
     template <typename Levels>
     void erase_from(Levels& side, Price price, Slot slot);
@@ -105,10 +101,13 @@ private:
     void append(Level& level, Slot slot);  // join the back of the queue
     void unlink(Level& level, Slot slot);  // leave the queue from anywhere in it
 
-    OrderPool pool_;
+    OrderPool pool_;  // every waiting order
     BidLevels bids_;
     AskLevels asks_;
-    Index index_;
+
+    // Which pool slot each waiting order is in, so cancel() and modify() do
+    // not have to search. The slot's Order already records its side and price.
+    OrderIndex index_;
 };
 
 }  // namespace ome

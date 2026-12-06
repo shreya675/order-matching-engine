@@ -78,6 +78,7 @@ if(OME_BUILD_TESTS)
   add_executable(ome_tests
     tests/order_book_test.cpp
     tests/order_pool_test.cpp
+    tests/order_index_test.cpp
     tests/replay_test.cpp
     tests/differential_test.cpp
     tests/workload_test.cpp

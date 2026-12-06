@@ -4,7 +4,7 @@ A limit order book and matching engine in C++17. It takes buy and sell orders,
 matches them by **price-time priority**, and reports everything that happens
 as a stream of events.
 
-> Status: Phase 4 of 7 in progress (optimisation, step 1 of 3 done). See the roadmap below.
+> Status: Phase 4 of 7 in progress (optimisation, step 2 of 3 done). See the roadmap below.
 
 ## What it does today
 
@@ -39,7 +39,8 @@ order, a modify and a cancel against the same book.
 
 ## Build and run
 
-You need CMake 3.16+ and a C++17 compiler (GCC, Clang or MSVC).
+You need CMake 3.16+ and a C++17 compiler. It is built and tested with GCC
+and Clang on Linux (including WSL); other compilers are untested.
 
 ```bash
 cmake -S . -B build
@@ -211,6 +212,32 @@ orders sit next to each other in memory rather than scattered across the heap.
 Allocation fell from 171 to 86, exactly half, because the hash map still
 allocates one node per order. That is the next target.
 
+### Step 2: flat hash table for order IDs
+
+**Change.** The map from order ID to pool slot was a `std::unordered_map`,
+which keeps every entry in its own allocated node. It is now an
+open-addressing table (`include/ome/order_index.hpp`): all entries sit
+directly in one array, a lookup hashes the ID to a starting position and walks
+forward until it finds the ID or an empty position, and the array is kept at
+most half full so the walk is nearly always one or two steps.
+
+Two details matter:
+
+- **Hashing.** Order IDs are consecutive numbers, which would pile up in long
+  runs if used directly. Each ID is multiplied by a large odd constant
+  (Fibonacci hashing) to spread neighbours evenly across the table.
+- **Erasing.** Removing an entry slides the following entries back to close
+  the gap (backward-shift deletion), so no "deleted" markers accumulate and
+  lookups stay short however long the engine runs.
+
+**Why it helps.** Placing or cancelling an order no longer allocates or frees
+anything, and a lookup touches one or two neighbouring array positions instead
+of following pointers to scattered nodes.
+
+**Effect on the profile.** Instructions per command fell from 428 to 325.
+Allocation fell from 86 to 1 (what remains is `std::map` creating a node when
+a new price level appears), and simulated data-cache misses fell by 27%.
+
 ## How it is tested
 
 | Test | What it checks |
@@ -219,6 +246,7 @@ allocates one node per order. That is the next target.
 | Replay tests (`replay_test.cpp`) | The text format, and that a scenario file produces exactly the expected event file |
 | Differential test (`differential_test.cpp`) | 100,000 random commands produce exactly the same events as a second, deliberately simple implementation |
 | Pool tests (`order_pool_test.cpp`) | Slots are recycled, reused slots start clean, and the pool stops growing once it is recycling |
+| Index tests (`order_index_test.cpp`) | The hash table stays in agreement with `std::unordered_map` through 400,000 random inserts and erases |
 | Workload tests (`workload_test.cpp`) | The benchmark's order generator is repeatable and produces the mix it claims: orders trade, prices move, the book stays near its target depth |
 
 The differential test is the safety net for later phases. When the data
@@ -230,6 +258,7 @@ structures are replaced with faster ones, it proves the behaviour is unchanged.
 include/ome/types.hpp          orders, events and the basic types
 include/ome/order_book.hpp     OrderBook interface
 include/ome/order_pool.hpp     recycled storage for waiting orders
+include/ome/order_index.hpp    hash table from order ID to pool slot
 include/ome/replay.hpp         text format for commands and events
 src/order_book.cpp             matching, resting, cancel and modify logic
 src/replay.cpp                 parsing commands, formatting events
@@ -257,9 +286,9 @@ price levels.
 from the front, which is what gives time priority. The queue is an intrusive
 doubly linked list through the order pool (see the optimisation log).
 
-**Cancel is O(1) after the lookup.** A hash map from order ID to the order's
-pool slot means a cancel does not search the book, and the order's own links
-let it be removed from the middle of its queue directly.
+**Cancel is O(1).** A hash table from order ID to the order's pool slot means
+a cancel does not search the book, and the order's own links let it be removed
+from the middle of its queue directly.
 
 **Trades happen at the resting order's price.** If a seller is waiting at 100
 and a buyer arrives willing to pay 105, they trade at 100.
