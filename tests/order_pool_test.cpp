@@ -1,8 +1,8 @@
+#include "ome/order_pool.hpp"
+
 #include <gtest/gtest.h>
 
 #include <vector>
-
-#include "ome/order_pool.hpp"
 
 using ome::Order;
 using ome::OrderId;
@@ -46,7 +46,7 @@ TEST(OrderPool, ReusesTheMostRecentlyReleasedSlotFirst) {
     pool.release(a);
     pool.release(b);
 
-    // Last released, first reused.
+    // LIFO reuse.
     EXPECT_EQ(pool.allocate(order_with_id(3)), b);
     EXPECT_EQ(pool.allocate(order_with_id(4)), a);
     EXPECT_EQ(pool[b].order.id, 3u);
@@ -57,7 +57,7 @@ TEST(OrderPool, ReusedSlotStartsUnlinkedAgain) {
     OrderPool pool;
     const OrderPool::Slot a = pool.allocate(order_with_id(1));
     const OrderPool::Slot b = pool.allocate(order_with_id(2));
-    pool[a].next = b;  // as if the two were chained in a queue
+    pool[a].next = b;
     pool[b].prev = a;
     pool.release(b);
 
@@ -75,7 +75,7 @@ TEST(OrderPool, StopsGrowingOnceSlotsAreBeingRecycled) {
     }
     EXPECT_EQ(pool.capacity_used(), 100u);
 
-    // A long run of "one order leaves, one arrives" must not need more room.
+    // Steady churn must not grow the pool.
     for (OrderId id = 101; id <= 10'000; ++id) {
         const std::size_t victim = static_cast<std::size_t>(id % 100);
         pool.release(slots[victim]);

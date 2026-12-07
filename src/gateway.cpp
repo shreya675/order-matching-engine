@@ -19,8 +19,7 @@ namespace ome {
 
 namespace {
 
-// epoll hands back a number we chose for each socket. Connections use their
-// ID; these two values mark the sockets that are not connections.
+// epoll user data: connections use their ID, these two mark the other sockets.
 constexpr std::uint64_t kListenTag = 0;
 constexpr std::uint64_t kWakeTag = 1;
 
@@ -32,9 +31,8 @@ std::runtime_error system_error(const char* what) {
 
 bool would_block() { return errno == EAGAIN || errno == EWOULDBLOCK; }
 
-// What the client is shown for an event. Inside the engine an order ID is
-// (connection ID << 32) | the client's own ID, which is what keeps clients'
-// orders apart. The client only ever sees its own half.
+// Internal order IDs are (connection ID << 32) | client ID. A client only sees
+// the low half, and only for its own orders.
 wire::Reply to_reply(const Event& event, std::uint32_t connection_id) {
     wire::Reply reply{};
     reply.type = event.type;
@@ -50,7 +48,7 @@ wire::Reply to_reply(const Event& event, std::uint32_t connection_id) {
 
 }  // namespace
 
-// ---- Setting up and shutting down ---------------------------------------
+// ---- Setup and shutdown -----------------------------------------------------
 
 Gateway::Gateway(std::uint16_t port, Options options)
     : options_(options), engine_(options.queue_capacity) {
@@ -64,13 +62,11 @@ Gateway::Gateway(std::uint16_t port, Options options)
     };
 
     try {
-        // Non-blocking from the start: no call on this socket may ever wait.
         listen_fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (listen_fd_ < 0) {
             throw system_error("socket");
         }
 
-        // Lets the server restart straight away on the same port.
         const int yes = 1;
         ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
 
@@ -85,7 +81,7 @@ Gateway::Gateway(std::uint16_t port, Options options)
             throw system_error("listen");
         }
 
-        // Ask which port was assigned, for the "any free port" case.
+        // Resolve the actual port when 0 was requested.
         socklen_t length = sizeof address;
         if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
             throw system_error("getsockname");
@@ -142,7 +138,7 @@ void Gateway::stop() {
     stopped_ = true;
     stop_requested_.store(true, std::memory_order_release);
 
-    // The I/O thread may be asleep in epoll_wait; writing here wakes it.
+    // Wake the I/O thread if it is blocked in epoll_wait.
     const std::uint64_t one = 1;
     const ssize_t written = ::write(wake_fd_, &one, sizeof one);
     (void)written;
@@ -160,18 +156,15 @@ Gateway::Stats Gateway::stats() const {
     return stats;
 }
 
-// ---- The I/O thread --------------------------------------------------------
+// ---- I/O thread --------------------------------------------------------------
 
 void Gateway::io_loop() {
     epoll_event ready[64];
     bool commands_in_progress = false;
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
-        // While the engine is still working on commands, their events could
-        // appear at any moment, so do not sleep: just check the sockets and
-        // carry on. With nothing in progress, sleep until a socket needs
-        // attention (a new command will wake us through its socket), unless
-        // the gateway was configured never to sleep.
+        // Poll without blocking while commands are in flight; otherwise block until
+        // a socket is ready.
         const int timeout_ms = (commands_in_progress || options_.busy_poll) ? 0 : 100;
         const int count = ::epoll_wait(epoll_fd_, ready, 64, timeout_ms);
         if (count < 0 && errno != EINTR) {
@@ -193,7 +186,7 @@ void Gateway::io_loop() {
 
             const auto found = connections_.find(static_cast<std::uint32_t>(tag));
             if (found == connections_.end()) {
-                continue;  // closed earlier in this same pass
+                continue;  // closed earlier in this pass
             }
             Connection& connection = found->second;
             if (ready[i].events & EPOLLIN) {
@@ -203,14 +196,13 @@ void Gateway::io_loop() {
                 flush(connection);
             }
             if (ready[i].events & (EPOLLERR | EPOLLHUP)) {
-                mark_for_close(connection);  // the connection is broken in both directions
+                mark_for_close(connection);
             }
         }
 
-        // Order matters here. The engine counts a command as processed only
-        // after queuing all of its events. So if the count read now equals
-        // the number submitted, every event already exists and the drain
-        // below collects them all, and it is safe to sleep afterwards.
+        // Read the processed count before draining. The engine bumps it only after
+        // queuing a command's events, so if it equals the number submitted, the
+        // drain below sees every event and blocking afterwards is safe.
         const std::uint64_t processed = engine_.commands_processed();
         deliver_events();
         finish_drained_connections(processed);
@@ -218,8 +210,7 @@ void Gateway::io_loop() {
         commands_in_progress = (processed != commands_submitted_);
     }
 
-    // Shutting down: let the engine finish what it was given and send the
-    // last events before hanging up on everyone.
+    // Let the engine finish and flush the last events before closing.
     engine_.request_stop();
     while (!engine_.finished()) {
         deliver_events();
@@ -237,17 +228,13 @@ void Gateway::io_loop() {
 }
 
 void Gateway::accept_connections() {
-    // Several clients may have connected since the last wake-up, so keep
-    // accepting until there are none left.
     while (true) {
         const int fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (fd < 0) {
-            return;  // no more waiting (or a transient error; try again next pass)
+            return;  // none pending, or a transient error
         }
 
-        // Send each small message immediately. By default TCP holds small
-        // writes back briefly hoping to combine them (Nagle's algorithm),
-        // which would add milliseconds to every reply.
+        // Disable Nagle's algorithm.
         const int yes = 1;
         ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
 
@@ -276,25 +263,23 @@ void Gateway::read_from(Connection& connection) {
     std::uint8_t buffer[kReadChunk];
     const ssize_t got = ::recv(connection.fd, buffer, sizeof buffer, 0);
     if (got < 0 && (would_block() || errno == EINTR)) {
-        return;  // nothing to read after all
+        return;
     }
     if (got < 0) {
         mark_for_close(connection);
         return;
     }
     if (got == 0) {
-        // The client has finished sending. It may still be waiting for
-        // replies to commands that are in the engine right now, so the
-        // connection is kept until those have been processed and sent.
+        // Half-close. Keep the connection until everything the client sent has
+        // been processed and its replies are flushed.
         connection.read_closed = true;
         connection.close_after = commands_submitted_;
-        update_interest(connection);  // stop asking epoll about reads
+        update_interest(connection);  // stop watching for reads
         draining_.push_back(connection.id);
         return;
     }
 
-    // Bytes are added to whatever was left from last time, because a message
-    // can arrive split across two reads.
+    // A message can be split across reads, so append to what is left over.
     connection.incoming.insert(connection.incoming.end(), buffer, buffer + got);
 
     if (!decode_and_submit(connection)) {
@@ -303,8 +288,8 @@ void Gateway::read_from(Connection& connection) {
     }
 }
 
-// Turns every complete message in the connection's buffer into a command for
-// the engine. Returns false if the bytes are not valid messages.
+// Decodes every complete message in the buffer and submits it. Returns false
+// on malformed input.
 bool Gateway::decode_and_submit(Connection& connection) {
     std::size_t offset = 0;
     while (true) {
@@ -317,18 +302,15 @@ bool Gateway::decode_and_submit(Connection& connection) {
             return false;
         }
         if (result == wire::DecodeResult::NeedMoreData) {
-            break;  // the rest of this message has not arrived yet
+            break;
         }
         offset += consumed;
 
-        // Prefixing the connection's ID makes this client's order IDs
-        // distinct from everyone else's inside the book.
         const OrderId internal_id = (static_cast<OrderId>(connection.id) << 32) | request.order_id;
         const Command command{request.type,       internal_id,   request.side,
                               request.order_type, request.price, request.quantity};
 
-        // If the engine's input queue is full it is usually because its
-        // output queue is full too, and emptying that is this thread's job.
+        // A full input queue usually means the output queue is full; drain it.
         while (!engine_.try_submit(command, connection.id)) {
             deliver_events();
         }
@@ -341,15 +323,14 @@ bool Gateway::decode_and_submit(Connection& connection) {
     return true;
 }
 
-// Moves every event the engine has produced into its client's send buffer,
-// then tries to send.
+// Moves pending events into the per-connection send buffers and flushes them.
 void Gateway::deliver_events() {
     EventMessage message{};
     while (engine_.try_receive(message)) {
         const auto connection_id = static_cast<std::uint32_t>(message.tag);
         const auto found = connections_.find(connection_id);
         if (found == connections_.end() || found->second.closing) {
-            continue;  // the client has gone; nobody to tell
+            continue;  // client has gone
         }
         Connection& connection = found->second;
 
@@ -377,12 +358,10 @@ void Gateway::deliver_events() {
     to_flush_.clear();
 }
 
-// Sends as much of the connection's waiting data as the socket will take.
 void Gateway::flush(Connection& connection) {
     while (connection.outgoing_sent < connection.outgoing.size()) {
         const std::size_t remaining = connection.outgoing.size() - connection.outgoing_sent;
-        // MSG_NOSIGNAL: if the client has gone, report an error instead of
-        // killing the whole server with a SIGPIPE signal.
+        // MSG_NOSIGNAL: get EPIPE instead of SIGPIPE if the peer has gone.
         const ssize_t sent =
             ::send(connection.fd, connection.outgoing.data() + connection.outgoing_sent, remaining,
                    MSG_NOSIGNAL);
@@ -394,8 +373,7 @@ void Gateway::flush(Connection& connection) {
             continue;
         }
         if (sent < 0 && would_block()) {
-            // The client's receive buffer is full. Keep what is left, and ask
-            // epoll to say when the socket can take more.
+            // Socket buffer full: keep the remainder and wait for EPOLLOUT.
             connection.outgoing.erase(connection.outgoing.begin(),
                                       connection.outgoing.begin() +
                                           static_cast<std::ptrdiff_t>(connection.outgoing_sent));
@@ -420,8 +398,7 @@ void Gateway::watch_for_writability(Connection& connection, bool enable) {
     update_interest(connection);
 }
 
-// Tells epoll what to report for this connection: readable unless the client
-// has finished sending, writable only while data is waiting to go out.
+// EPOLLIN unless half-closed; EPOLLOUT only while data is pending.
 void Gateway::update_interest(Connection& connection) {
     epoll_event interest{};
     interest.events = 0;
@@ -442,28 +419,26 @@ void Gateway::mark_for_close(Connection& connection) {
     }
 }
 
-// Closes the connections of clients that finished sending, once the engine
-// has processed everything they sent and all of their replies have gone out.
+// Closes half-closed connections whose commands are processed and replies sent.
 void Gateway::finish_drained_connections(std::uint64_t processed) {
     std::size_t kept = 0;
     for (const std::uint32_t id : draining_) {
         const auto found = connections_.find(id);
         if (found == connections_.end() || found->second.closing) {
-            continue;  // already closed or about to be, for another reason
+            continue;
         }
         Connection& connection = found->second;
         const bool all_processed = processed >= connection.close_after;
         if (all_processed && connection.outgoing.empty()) {
             mark_for_close(connection);
         } else {
-            draining_[kept++] = id;  // not done yet; look again next pass
+            draining_[kept++] = id;
         }
     }
     draining_.resize(kept);
 }
 
-// Connections are closed here, at the end of a pass, never in the middle of
-// one, so nothing is left holding a reference to a connection that has gone.
+// Connections are only closed here, at the end of a pass.
 void Gateway::close_marked_connections() {
     for (const std::uint32_t id : to_close_) {
         const auto found = connections_.find(id);

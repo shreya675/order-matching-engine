@@ -1,9 +1,6 @@
-// ome_replay: run a file of order commands through the book and print every
-// event. With no argument it reads commands from standard input.
+// ome_replay: applies a file of commands (or stdin) to a book and prints every event.
 //
 //   ome_replay tests/data/basic_scenario.txt
-//
-// The command and event formats are described in include/ome/replay.hpp.
 
 #include <fstream>
 #include <iostream>

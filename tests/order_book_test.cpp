@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+using ome::DepthLevel;
 using ome::Event;
 using ome::EventType;
 using ome::NewOrder;
@@ -13,7 +14,7 @@ using ome::Quantity;
 using ome::RejectReason;
 using ome::Side;
 
-// Prices in these tests are in ticks: 10000 means Rs 100.00.
+// Prices are in ticks: 10000 = Rs 100.00.
 
 namespace {
 
@@ -31,7 +32,7 @@ NewOrder market(OrderId id, Side side, Quantity quantity) {
     return NewOrder{id, side, OrderType::Market, 0, quantity};
 }
 
-// Places an order and returns only the events that this one order produced.
+// Submits an order and returns the events it produced.
 Events place(OrderBook& book, const NewOrder& order) {
     Events events;
     book.submit(order, events);
@@ -165,8 +166,7 @@ TEST(OrderBook, BuySweepsAskLevelsCheapestFirst) {
     EXPECT_EQ(fills[1].price, 10100);
     EXPECT_EQ(fills[1].quantity, 10u);
 
-    // 102 was above the buyer's limit, so it is untouched and the buyer's
-    // last 5 wait as the new best bid.
+    // 10200 is above the limit, so it is untouched and the remainder rests.
     EXPECT_EQ(*book.best_ask(), 10200);
     EXPECT_EQ(*book.best_bid(), 10100);
     EXPECT_EQ(book.volume_at(Side::Buy, 10100), 5u);
@@ -286,7 +286,7 @@ TEST(MarketOrder, IgnoresItsPriceField) {
     OrderBook book;
     place(book, limit(1, Side::Sell, 10000, 10));
 
-    // A nonsense price on a market order is neither rejected nor used.
+    // The price on a market order is ignored.
     Events events;
     EXPECT_TRUE(book.submit(NewOrder{2, Side::Buy, OrderType::Market, -5, 10}, events));
     ASSERT_EQ(trades(events).size(), 1u);
@@ -560,7 +560,7 @@ TEST(PriceBand, MarketOrdersAreNotSubjectToTheBand) {
     OrderBook book(9'000, 11'000);
     place(book, limit(1, Side::Sell, 10'000, 10));
 
-    // A market order names no price, so the band has nothing to check.
+    // Market orders are not subject to the band.
     const Events fills = trades(place(book, market(2, Side::Buy, 10)));
     ASSERT_EQ(fills.size(), 1u);
     EXPECT_EQ(fills[0].price, 10'000);
@@ -700,7 +700,7 @@ TEST(Events, RejectsDuplicateIdWithoutTouchingTheBook) {
 
 TEST(Events, AreAppendedInTheOrderTheyHappen) {
     OrderBook book;
-    Events events;  // one list shared by every call; the book never clears it
+    Events events;  // shared across calls; the book only appends
 
     book.submit(limit(1, Side::Sell, 10000, 10), events);
     book.submit(ioc(2, Side::Buy, 10000, 15), events);
@@ -712,4 +712,110 @@ TEST(Events, AreAppendedInTheOrderTheyHappen) {
     EXPECT_TRUE(events[2].type == EventType::Trade);      // 2 fills against 1
     EXPECT_TRUE(events[3].type == EventType::Cancelled);  // rest of 2
     EXPECT_TRUE(events[4].type == EventType::Rejected);   // unknown cancel
+}
+
+// ---- Market depth --------------------------------------------------------
+
+TEST(Depth, IsEmptyForAnEmptyBook) {
+    OrderBook book;
+    EXPECT_TRUE(book.depth(Side::Buy, 10).empty());
+    EXPECT_TRUE(book.depth(Side::Sell, 10).empty());
+}
+
+TEST(Depth, ListsBidsFromTheHighestPriceDown) {
+    OrderBook book;
+    place(book, limit(1, Side::Buy, 9990, 10));
+    place(book, limit(2, Side::Buy, 10000, 20));
+    place(book, limit(3, Side::Buy, 9950, 30));
+    place(book, limit(4, Side::Buy, 10000, 5));  // second order at the best price
+
+    const std::vector<DepthLevel> bids = book.depth(Side::Buy, 10);
+    ASSERT_EQ(bids.size(), 3u);
+    EXPECT_EQ(bids[0].price, 10000);
+    EXPECT_EQ(bids[0].quantity, 25u);
+    EXPECT_EQ(bids[0].orders, 2u);
+    EXPECT_EQ(bids[1].price, 9990);
+    EXPECT_EQ(bids[1].quantity, 10u);
+    EXPECT_EQ(bids[1].orders, 1u);
+    EXPECT_EQ(bids[2].price, 9950);
+    EXPECT_EQ(bids[2].quantity, 30u);
+    EXPECT_TRUE(book.depth(Side::Sell, 10).empty());
+}
+
+TEST(Depth, ListsAsksFromTheLowestPriceUp) {
+    OrderBook book;
+    place(book, limit(1, Side::Sell, 10100, 10));
+    place(book, limit(2, Side::Sell, 10050, 20));
+    place(book, limit(3, Side::Sell, 10300, 30));
+
+    const std::vector<DepthLevel> asks = book.depth(Side::Sell, 10);
+    ASSERT_EQ(asks.size(), 3u);
+    EXPECT_EQ(asks[0].price, 10050);
+    EXPECT_EQ(asks[1].price, 10100);
+    EXPECT_EQ(asks[2].price, 10300);
+}
+
+TEST(Depth, StopsAtTheRequestedNumberOfLevels) {
+    OrderBook book;
+    for (OrderId id = 1; id <= 8; ++id) {
+        place(book, limit(id, Side::Sell, 10000 + static_cast<Price>(id) * 7, 1));
+    }
+
+    const std::vector<DepthLevel> asks = book.depth(Side::Sell, 3);
+    ASSERT_EQ(asks.size(), 3u);
+    EXPECT_EQ(asks[2].price, 10021);
+    EXPECT_TRUE(book.depth(Side::Sell, 0).empty());
+}
+
+TEST(Depth, FollowsTradesCancelsAndModifies) {
+    OrderBook book;
+    place(book, limit(1, Side::Sell, 10050, 40));
+    place(book, limit(2, Side::Sell, 10050, 25));
+    place(book, limit(3, Side::Sell, 10100, 60));
+
+    place(book, ioc(4, Side::Buy, 10050, 50));  // fills order 1 and 10 of order 2
+    std::vector<DepthLevel> asks = book.depth(Side::Sell, 10);
+    ASSERT_EQ(asks.size(), 2u);
+    EXPECT_EQ(asks[0].quantity, 15u);
+    EXPECT_EQ(asks[0].orders, 1u);
+
+    Events events;
+    book.cancel(2, events);  // the level at 10050 is now empty
+    asks = book.depth(Side::Sell, 10);
+    ASSERT_EQ(asks.size(), 1u);
+    EXPECT_EQ(asks[0].price, 10100);
+
+    book.modify(3, 10200, 7, events);
+    asks = book.depth(Side::Sell, 10);
+    ASSERT_EQ(asks.size(), 1u);
+    EXPECT_EQ(asks[0].price, 10200);
+    EXPECT_EQ(asks[0].quantity, 7u);
+}
+
+TEST(Depth, ReachesBothEdgesOfThePriceBand) {
+    OrderBook book(100, 200);
+    place(book, limit(1, Side::Buy, 100, 1));
+    place(book, limit(2, Side::Buy, 150, 2));
+    place(book, limit(3, Side::Sell, 160, 3));
+    place(book, limit(4, Side::Sell, 200, 4));
+
+    const std::vector<DepthLevel> bids = book.depth(Side::Buy, 10);
+    const std::vector<DepthLevel> asks = book.depth(Side::Sell, 10);
+    ASSERT_EQ(bids.size(), 2u);
+    ASSERT_EQ(asks.size(), 2u);
+    EXPECT_EQ(bids[1].price, 100);
+    EXPECT_EQ(asks[1].price, 200);
+}
+
+TEST(OpenQuantity, IsWhatIsStillUnfilledOrZeroIfTheOrderHasGone) {
+    OrderBook book;
+    place(book, limit(1, Side::Sell, 10000, 50));
+    EXPECT_EQ(book.open_quantity(1), 50u);
+    EXPECT_EQ(book.open_quantity(2), 0u);  // never existed
+
+    place(book, ioc(2, Side::Buy, 10000, 20));
+    EXPECT_EQ(book.open_quantity(1), 30u);
+
+    place(book, market(3, Side::Buy, 30));
+    EXPECT_EQ(book.open_quantity(1), 0u);  // completely filled
 }

@@ -15,9 +15,8 @@ namespace {
 using Bids = PriceLadder<BestIs::Highest>;
 using Asks = PriceLadder<BestIs::Lowest>;
 
-// The ladder itself does not store orders; the book tells it when a level
-// gains its first order or loses its last one. These helpers stand in for
-// the book by making the level look non-empty or empty to match.
+// The ladder does not store orders, so these stand in for the book by making a
+// level look occupied or empty.
 template <typename Ladder>
 void fill(Ladder& ladder, Price price) {
     ladder.level(price).head = 0;
@@ -129,8 +128,7 @@ TEST(PriceLadder, ABandOfASinglePriceWorks) {
     EXPECT_TRUE(asks.empty());
 }
 
-// The bitmap is searched 64 prices at a time, so the positions most likely to
-// hide a mistake are the first and last bit of each 64-price block.
+// The bitmap is scanned 64 levels at a time; test the first and last bit of each word.
 TEST(PriceLadder, FindsTheNextLevelAcrossLongGapsAndBlockBoundaries) {
     const Price base = 1;
     const std::vector<Price> offsets = {0,   1,   62,  63,  64,   65,    127,
@@ -160,11 +158,44 @@ TEST(PriceLadder, FindsTheNextLevelAcrossLongGapsAndBlockBoundaries) {
     EXPECT_TRUE(bids.empty());
 }
 
-// A long random mix of levels filling and emptying, checked against std::set,
-// which keeps its contents sorted and so always knows the true best price.
+// Random fills and drains checked against a sorted std::set.
+TEST(PriceLadder, WalksBidsDownwardsThroughOccupiedPricesOnly) {
+    Bids bids(100, 1000);
+    for (const Price price : {120, 500, 501, 999}) {
+        fill(bids, price);
+    }
+
+    Price next = 0;
+    ASSERT_TRUE(bids.next_worse_price(999, next));
+    EXPECT_EQ(next, 501);
+    ASSERT_TRUE(bids.next_worse_price(501, next));
+    EXPECT_EQ(next, 500);
+    ASSERT_TRUE(bids.next_worse_price(500, next));
+    EXPECT_EQ(next, 120);
+    EXPECT_FALSE(bids.next_worse_price(120, next));
+    EXPECT_FALSE(bids.next_worse_price(100, next));  // the very bottom of the band
+}
+
+TEST(PriceLadder, WalksAsksUpwardsThroughOccupiedPricesOnly) {
+    Asks asks(100, 1000);
+    for (const Price price : {120, 500, 501, 999}) {
+        fill(asks, price);
+    }
+
+    Price next = 0;
+    ASSERT_TRUE(asks.next_worse_price(120, next));
+    EXPECT_EQ(next, 500);
+    ASSERT_TRUE(asks.next_worse_price(500, next));
+    EXPECT_EQ(next, 501);
+    ASSERT_TRUE(asks.next_worse_price(501, next));
+    EXPECT_EQ(next, 999);
+    EXPECT_FALSE(asks.next_worse_price(999, next));
+    EXPECT_FALSE(asks.next_worse_price(1000, next));  // the very top of the band
+}
+
 TEST(PriceLadder, MatchesASortedSetOnRandomFillsAndDrains) {
     const Price low = 9'000;
-    const Price high = 9'000 + 700;  // about eleven 64-price blocks
+    const Price high = 9'000 + 700;  // spans eleven 64-level words
 
     for (unsigned seed = 1; seed <= 10; ++seed) {
         std::mt19937_64 rng(seed);
@@ -193,6 +224,23 @@ TEST(PriceLadder, MatchesASortedSetOnRandomFillsAndDrains) {
                 ASSERT_EQ(asks.best_price(), *occupied.begin())
                     << "seed " << seed << ", step " << step;
             }
+        }
+
+        // Walking from the best price must visit every occupied price in order.
+        if (!occupied.empty()) {
+            std::vector<Price> downwards{bids.best_price()};
+            std::vector<Price> upwards{asks.best_price()};
+            Price next = 0;
+            while (bids.next_worse_price(downwards.back(), next)) {
+                downwards.push_back(next);
+            }
+            while (asks.next_worse_price(upwards.back(), next)) {
+                upwards.push_back(next);
+            }
+            EXPECT_TRUE(downwards == std::vector<Price>(occupied.rbegin(), occupied.rend()))
+                << "seed " << seed;
+            EXPECT_TRUE(upwards == std::vector<Price>(occupied.begin(), occupied.end()))
+                << "seed " << seed;
         }
     }
 }

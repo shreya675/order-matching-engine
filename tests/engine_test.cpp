@@ -1,7 +1,5 @@
-// Tests for the three-thread pipeline. The central claim is that putting the
-// order book behind queues and on its own thread changes nothing about its
-// results: the same commands must produce the same events in the same order
-// as calling the book directly.
+// The pipeline must produce exactly the events of a directly called OrderBook,
+// in the same order.
 
 #include "ome/engine.hpp"
 
@@ -31,7 +29,7 @@ using ome::SpscQueue;
 
 namespace {
 
-// A stream that exercises every command kind, with plenty of trades.
+// Exercises every command kind, with plenty of trades.
 std::vector<Command> test_commands() {
     ome::bench::WorkloadConfig config;
     config.commands = 30'000;
@@ -44,8 +42,7 @@ std::vector<Command> test_commands() {
     return commands;
 }
 
-// What calling the book directly produces. Each event is tagged with the
-// position of the command that caused it.
+// Expected events; each is tagged with the index of its command.
 std::vector<EventMessage> run_directly(const std::vector<Command>& commands, OrderBook& book) {
     std::vector<EventMessage> result;
     OrderBook::Events events;
@@ -67,7 +64,7 @@ void receive_everything(MatchingEngine<Queue>& engine, std::vector<EventMessage>
         if (engine.try_receive(message)) {
             received.push_back(message);
         } else if (engine.finished()) {
-            while (engine.try_receive(message)) {  // anything queued just before it finished
+            while (engine.try_receive(message)) {
                 received.push_back(message);
             }
             return;
@@ -77,8 +74,7 @@ void receive_everything(MatchingEngine<Queue>& engine, std::vector<EventMessage>
     }
 }
 
-// Runs the commands through an engine using three threads: this one submits,
-// the engine's own thread matches, and a third collects the events.
+// Three threads: this one submits, the engine matches, a third collects.
 template <template <typename> class Queue>
 std::vector<EventMessage> run_through_engine(const std::vector<Command>& commands,
                                              MatchingEngine<Queue>& engine) {
@@ -103,7 +99,7 @@ bool same_event(const EventMessage& a, const EventMessage& b) {
            a.event.quantity == b.event.quantity;
 }
 
-// Index of the first event that differs, or the common length if none does.
+// Index of the first differing event, or the common length.
 std::size_t first_difference(const std::vector<EventMessage>& a,
                              const std::vector<EventMessage>& b) {
     std::size_t i = 0;
@@ -126,7 +122,6 @@ void produces_the_same_events_as_the_book(std::size_t queue_capacity) {
     ASSERT_EQ(actual.size(), expected.size());
     ASSERT_EQ(first_difference(actual, expected), expected.size());
 
-    // The engine's book must have ended in the same state too.
     EXPECT_EQ(engine.book().order_count(), direct_book.order_count());
     EXPECT_TRUE(engine.book().best_bid() == direct_book.best_bid());
     EXPECT_TRUE(engine.book().best_ask() == direct_book.best_ask());
@@ -142,8 +137,7 @@ TEST(MatchingEngine, MutexPipelineMatchesTheBookExactly) {
     produces_the_same_events_as_the_book<MutexQueue>(65'536);
 }
 
-// With room for only two items, every stage is constantly waiting for the
-// next one. Nothing may be lost, repeated or reordered under that pressure.
+// Two-slot queues keep every stage blocked on the next.
 TEST(MatchingEngine, LockFreePipelineIsCorrectWithTinyQueues) {
     produces_the_same_events_as_the_book<SpscQueue>(2);
 }
@@ -156,7 +150,7 @@ TEST(MatchingEngine, EveryEventCarriesItsCommandsTag) {
     MatchingEngine<SpscQueue> engine(1024);
     engine.start();
 
-    // A resting sell, then a buy that trades with it and cancels its remainder.
+    // A resting sell, then a buy that trades and cancels its remainder.
     engine.submit(Command{CommandType::New, 1, Side::Sell, OrderType::Limit, 10000, 10}, 111);
     engine.submit(Command{CommandType::New, 2, Side::Buy, OrderType::ImmediateOrCancel, 10000, 15},
                   222);
@@ -190,26 +184,22 @@ TEST(MatchingEngine, CanBeDestroyedWithoutEverBeingStarted) {
     EXPECT_FALSE(engine.finished());
 }
 
-// Nobody collects the events here, and there are more of them than the output
-// queue can hold. Destroying the engine must still return instead of waiting
-// forever for a consumer that will never come.
+// More events than the output queue holds and nobody collecting them: the
+// destructor must still return.
 TEST(MatchingEngine, DestructorDoesNotHangWhenEventsAreNeverCollected) {
     {
         MatchingEngine<SpscQueue> engine(8);
         engine.start();
 
-        // Each order produces one event. The output queue holds 8, so the
-        // matching thread gets stuck trying to publish the 9th while the
-        // remaining commands wait in the input queue.
+        // One event per order and room for 8: the matching thread blocks on the 9th.
         for (ome::OrderId id = 1; id <= 12; ++id) {
             engine.submit(Command{CommandType::New, id, Side::Buy, OrderType::Limit, 10000, 1});
         }
     }
-    SUCCEED();  // reaching this line is the test
+    SUCCEED();  // must not hang
 }
 
-// A single thread can drive the engine by itself, as long as it keeps
-// collecting events while it submits.
+// A single thread can submit and receive, as long as it keeps draining events.
 TEST(MatchingEngine, OneThreadCanBothSubmitAndReceive) {
     const std::vector<Command> commands = test_commands();
     OrderBook direct_book;
@@ -222,7 +212,7 @@ TEST(MatchingEngine, OneThreadCanBothSubmitAndReceive) {
     EventMessage message{};
     for (std::size_t i = 0; i < commands.size(); ++i) {
         while (!engine.try_submit(commands[i], i)) {
-            while (engine.try_receive(message)) {  // make room downstream
+            while (engine.try_receive(message)) {  // drain
                 received.push_back(message);
             }
         }

@@ -1,23 +1,11 @@
-// ome_netbench: measures the engine as a client on the network sees it.
+// ome_netbench: the engine measured from a TCP client. Starts a gateway
+// in-process on a free port and drives it over loopback.
 //
-//     client  --TCP-->  gateway (I/O thread)  -->  matching thread
-//     client  <--TCP--  gateway (I/O thread)  <--  matching thread
+// Throughput: first byte sent to last reply received, sending unthrottled.
+// Latency:    one command at a time at a fixed rate, timed from its scheduled
+//             send time to its first reply.
 //
-// It starts a gateway inside this program on a free port, connects to it over
-// the machine's loopback network, and sends the same workload as the other
-// benchmarks through a real TCP connection in the binary protocol.
-//
-// It reports:
-//
-//   Throughput  Commands per second, from the first byte sent to the last
-//               reply received, sending as fast as the connection accepts.
-//
-//   Latency     Round trip for one command: from when it was due to be sent
-//               until its first reply arrived, with commands sent one at a
-//               time at a steady rate.
-//
-// Every run also checks that the replies are exactly what the order book
-// produces when called directly.
+// Each run is checked against the events produced by a single-threaded book.
 //
 // Usage: ome_netbench [--commands N] [--depth N] [--seed N] [--runs N]
 //                     [--rate N] [--seconds N]
@@ -53,15 +41,15 @@ using ome::bench::Workload;
 using ome::bench::WorkloadConfig;
 
 using Clock = std::chrono::steady_clock;
-using Nanoseconds = std::uint32_t;  // up to about 4.2 seconds
+using Nanoseconds = std::uint32_t;  // up to ~4.2 s
 
 // ---- Command-line options --------------------------------------------------
 
 struct Options {
     WorkloadConfig workload;
     int runs = 5;
-    std::uint64_t rate = 20'000;  // commands per second in the latency test
-    std::uint64_t seconds = 4;    // how long the latency test sends for
+    std::uint64_t rate = 20'000;  // commands/s in the latency test
+    std::uint64_t seconds = 4;    // duration of the latency test
 };
 
 void print_usage() {
@@ -84,7 +72,6 @@ bool parse_number(const char* text, T& value) {
 }
 
 bool parse_options(int argc, char** argv, Options& options) {
-    // Arguments come in pairs: a name, then its value.
     for (int i = 1; i < argc; i += 2) {
         const std::string name = argv[i];
         const char* value = (i + 1 < argc) ? argv[i + 1] : nullptr;
@@ -117,10 +104,10 @@ bool parse_options(int argc, char** argv, Options& options) {
 
 // ---- Preparing the stream ----------------------------------------------------
 
-// A stream of commands already encoded as the bytes that go on the wire.
+// Commands pre-encoded in wire format.
 struct WireStream {
     std::vector<std::uint8_t> bytes;
-    std::vector<std::size_t> start;  // start[i] is where command i begins; one extra at the end
+    std::vector<std::size_t> start;  // offset of command i; one extra entry at the end
 };
 
 WireStream encode_all(const std::vector<Command>& commands) {
@@ -142,12 +129,11 @@ WireStream encode_all(const std::vector<Command>& commands) {
     return stream;
 }
 
-// What the gateway must send back, found by calling the order book directly.
+// Expected replies, from a single-threaded book.
 struct Reference {
     std::uint64_t prefill_events = 0;
-    std::vector<std::uint32_t> events_for;  // events_for[i]: how many events command i causes
-    std::vector<std::uint64_t>
-        checksum_after;  // checksum of all events up to and including command i
+    std::vector<std::uint32_t> events_for;      // events produced by command i
+    std::vector<std::uint64_t> checksum_after;  // running checksum after command i
 };
 
 Reference run_reference(const Workload& workload) {
@@ -189,15 +175,13 @@ std::uint64_t nanoseconds_between(Clock::time_point from, Clock::time_point to) 
 }
 
 struct RunResult {
-    bool completed = false;              // false if the connection failed part-way
-    double seconds = 0;                  // first byte sent to last reply received
-    std::uint64_t checksum = 0;          // of the replies received
-    std::vector<Nanoseconds> latencies;  // one per command, if the run was paced
+    bool completed = false;
+    double seconds = 0;
+    std::uint64_t checksum = 0;
+    std::vector<Nanoseconds> latencies;  // paced runs only
 };
 
-// Sends the first `count` measured commands through a fresh gateway.
-// `rate` is commands per second; 0 means send as fast as possible.
-// `busy_poll` makes the gateway's I/O thread spin instead of sleeping when idle.
+// `rate` is commands per second; 0 means unthrottled.
 RunResult run_once(const WireStream& prefill, const WireStream& measured,
                    const Reference& reference, std::size_t count, std::uint64_t rate,
                    bool busy_poll) {
@@ -207,8 +191,7 @@ RunResult run_once(const WireStream& prefill, const WireStream& measured,
         result.latencies.reserve(count);
     }
 
-    // The benchmark client reads as fast as it can, but give it plenty of
-    // slack so a momentary stall is not mistaken for a stuck client.
+    // Large backlog limit so a brief stall does not get the benchmark client dropped.
     ome::GatewayOptions options;
     options.max_client_backlog = std::size_t{1} << 30;
     options.busy_poll = busy_poll;
@@ -216,7 +199,7 @@ RunResult run_once(const WireStream& prefill, const WireStream& measured,
     gateway.start();
     ome::TcpClient client(gateway.port());
 
-    // Fill the book first; none of this is timed.
+    // Prefill; not timed.
     ome::wire::Reply reply{};
     if (!client.send_bytes(prefill.bytes.data(), prefill.bytes.size())) {
         return result;
@@ -228,21 +211,19 @@ RunResult run_once(const WireStream& prefill, const WireStream& measured,
     }
 
     const Clock::time_point start = Clock::now();
-    const std::uint64_t gap = paced ? 1'000'000'000 / rate : 0;  // nanoseconds between commands
+    const std::uint64_t gap = paced ? 1'000'000'000 / rate : 0;  // ns between commands
 
     // ---- Sender thread ----------------------------------------------------
     bool sent_everything = false;
     std::thread sender([&] {
         if (!paced) {
-            // One call: the operating system feeds the bytes to the server as
-            // fast as it will take them.
             sent_everything = client.send_bytes(measured.bytes.data(), measured.start[count]);
             return;
         }
         for (std::size_t i = 0; i < count; ++i) {
             const std::uint64_t due = static_cast<std::uint64_t>(i) * gap;
             while (nanoseconds_between(start, Clock::now()) < due) {
-                ome::cpu_pause();  // wait for this command's turn
+                ome::cpu_pause();
             }
             const std::size_t size = measured.start[i + 1] - measured.start[i];
             if (!client.send_bytes(measured.bytes.data() + measured.start[i], size)) {
@@ -253,8 +234,7 @@ RunResult run_once(const WireStream& prefill, const WireStream& measured,
     });
 
     // ---- Receiver (this thread) -------------------------------------------
-    // The reference says how many replies each command produces, which is how
-    // a reply is matched to the command that caused it.
+    // The reference gives the number of replies per command.
     Checksum checksum;
     bool received_everything = true;
     for (std::size_t i = 0; i < count && received_everything; ++i) {
@@ -395,8 +375,7 @@ int main(int argc, char** argv) {
                 with_commas(static_cast<std::uint64_t>(rates.front())).c_str());
 
     // ---- Latency ----------------------------------------------------------
-    // Measured twice: with the gateway's I/O thread sleeping when idle (the
-    // default), and with it spinning so that it never has to be woken up.
+    // Measured with the gateway blocking when idle, then with busy polling.
     const std::size_t paced_count =
         static_cast<std::size_t>(std::min<std::uint64_t>(all, options.rate * options.seconds));
     RunResult sleeping = run_once(prefill, measured, reference, paced_count, options.rate, false);

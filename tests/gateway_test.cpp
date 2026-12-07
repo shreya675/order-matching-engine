@@ -1,6 +1,4 @@
-// Tests for the TCP gateway. Each one starts a real server on a free port of
-// this machine and talks to it through real sockets, so they exercise the
-// same code path a client program would.
+// Each test starts a real gateway on a free port and talks to it over sockets.
 
 #include "ome/gateway.hpp"
 
@@ -42,7 +40,6 @@ Request cancel(std::uint32_t id) {
     return Request{CommandType::Cancel, id, Side::Buy, OrderType::Limit, 0, 0};
 }
 
-// A started gateway on a free port.
 std::unique_ptr<Gateway> running_gateway(Gateway::Options options = Gateway::Options()) {
     auto gateway = std::make_unique<Gateway>(0, options);
     gateway->start();
@@ -115,7 +112,7 @@ TEST(Gateway, TwoClientsCanTradeWithEachOther) {
     EXPECT_EQ(reply.order_id, 1u);
     EXPECT_EQ(reply.price, 10000);
     EXPECT_EQ(reply.quantity, 10u);
-    EXPECT_EQ(reply.resting_id, 0u);  // the other side's order ID is not revealed
+    EXPECT_EQ(reply.resting_id, 0u);  // other clients' IDs are not revealed
 }
 
 TEST(Gateway, OrderIdsArePrivateToEachConnection) {
@@ -124,7 +121,7 @@ TEST(Gateway, OrderIdsArePrivateToEachConnection) {
     TcpClient second(gateway->port());
     Reply reply{};
 
-    // Both use order ID 1. Neither is a duplicate of the other.
+    // Both use order ID 1 without clashing.
     ASSERT_TRUE(first.send(limit(1, Side::Buy, 10000, 10)));
     ASSERT_TRUE(first.receive(reply));
     EXPECT_TRUE(reply.type == EventType::Accepted);
@@ -132,18 +129,18 @@ TEST(Gateway, OrderIdsArePrivateToEachConnection) {
     ASSERT_TRUE(second.receive(reply));
     EXPECT_TRUE(reply.type == EventType::Accepted);
 
-    // The second client cancels "order 1", which can only mean its own.
+    // Cancels its own order 1.
     ASSERT_TRUE(second.send(cancel(1)));
     ASSERT_TRUE(second.receive(reply));
     EXPECT_TRUE(reply.type == EventType::Cancelled);
     EXPECT_EQ(reply.price, 9900);
 
-    // It has no order 1 left, and cannot reach the first client's.
+    // Nothing left to cancel; the other client's order 1 is out of reach.
     ASSERT_TRUE(second.send(cancel(1)));
     ASSERT_TRUE(second.receive(reply));
     EXPECT_TRUE(reply.reason == RejectReason::UnknownOrder);
 
-    // The first client's order is untouched.
+    // The first client's order is still there.
     ASSERT_TRUE(first.send(cancel(1)));
     ASSERT_TRUE(first.receive(reply));
     EXPECT_TRUE(reply.type == EventType::Cancelled);
@@ -175,7 +172,7 @@ TEST(Gateway, ServesManyClientsAtOnce) {
         connections.push_back(std::make_unique<TcpClient>(gateway->port()));
     }
 
-    // Everyone sends first, interleaved, and only then does anyone read.
+    // All clients send first, interleaved, before anyone reads.
     for (std::uint32_t id = 1; id <= orders_each; ++id) {
         for (auto& connection : connections) {
             ASSERT_TRUE(connection->send(limit(id, Side::Buy, 9000, 1)));
@@ -186,7 +183,7 @@ TEST(Gateway, ServesManyClientsAtOnce) {
             Reply reply{};
             ASSERT_TRUE(connection->receive(reply));
             ASSERT_TRUE(reply.type == EventType::Accepted);
-            ASSERT_EQ(reply.order_id, id);  // each client's replies are in its own order
+            ASSERT_EQ(reply.order_id, id);
         }
     }
 
@@ -203,7 +200,7 @@ TEST(Gateway, OrdersOutliveTheirOwnersConnection) {
         TcpClient seller(gateway->port());
         ASSERT_TRUE(seller.send(limit(1, Side::Sell, 10000, 10)));
         ASSERT_TRUE(seller.receive(reply));
-    }  // the seller disconnects here
+    }  // seller disconnects
 
     TcpClient buyer(gateway->port());
     ASSERT_TRUE(buyer.send(limit(1, Side::Buy, 10000, 10)));
@@ -214,8 +211,6 @@ TEST(Gateway, OrdersOutliveTheirOwnersConnection) {
 
 // ---- How bytes arrive ---------------------------------------------------------
 
-// TCP is free to deliver a message in pieces. Sending it one byte at a time
-// is the most extreme case of that.
 TEST(Gateway, AssemblesAMessageThatArrivesOneByteAtATime) {
     const auto gateway = running_gateway();
     TcpClient client(gateway->port());
@@ -232,7 +227,6 @@ TEST(Gateway, AssemblesAMessageThatArrivesOneByteAtATime) {
     EXPECT_EQ(reply.order_id, 42u);
 }
 
-// And it is equally free to deliver many messages in one piece.
 TEST(Gateway, SeparatesManyMessagesThatArriveTogether) {
     const auto gateway = running_gateway();
     TcpClient client(gateway->port());
@@ -252,9 +246,7 @@ TEST(Gateway, SeparatesManyMessagesThatArriveTogether) {
     }
 }
 
-// A client may send everything it has and immediately say "I am done
-// sending". The server must still answer all of it before hanging up; closing
-// straight away would throw away replies the client is waiting for.
+// After a half-close the server must still reply to everything before closing.
 TEST(Gateway, AnswersEverythingFromAClientThatHasFinishedSending) {
     const auto gateway = running_gateway();
     TcpClient client(gateway->port());
@@ -273,7 +265,7 @@ TEST(Gateway, AnswersEverythingFromAClientThatHasFinishedSending) {
         ASSERT_TRUE(client.receive(reply));
         ASSERT_EQ(reply.order_id, id);
     }
-    EXPECT_TRUE(client.wait_for_close());  // and then the server closes
+    EXPECT_TRUE(client.wait_for_close());
 }
 
 // ---- Clients that misbehave ---------------------------------------------------
@@ -287,7 +279,7 @@ TEST(Gateway, DisconnectsAClientThatSendsInvalidData) {
     EXPECT_TRUE(bad.wait_for_close());
     EXPECT_EQ(gateway->stats().protocol_errors, 1u);
 
-    // The server is unharmed and still serves others.
+    // The server keeps serving other clients.
     TcpClient good(gateway->port());
     Reply reply{};
     ASSERT_TRUE(good.send(limit(1, Side::Buy, 10000, 10)));
@@ -295,17 +287,14 @@ TEST(Gateway, DisconnectsAClientThatSendsInvalidData) {
     EXPECT_TRUE(reply.type == EventType::Accepted);
 }
 
-// A client that keeps sending but never reads its replies would make the
-// server hold an ever-growing pile of data for it. Past a limit, the server
-// drops that client instead.
+// A client that never reads is dropped once its backlog passes the limit.
 TEST(Gateway, DropsAClientThatNeverReadsItsReplies) {
     Gateway::Options options;
     options.max_client_backlog = 64 * 1024;
     const auto gateway = running_gateway(options);
     TcpClient stuck(gateway->port());
 
-    // Each cancel of an unknown order costs 8 bytes to send and produces a
-    // 24-byte reply, so the replies pile up three times as fast.
+    // An 8-byte cancel of an unknown order produces a 24-byte reply.
     std::vector<std::uint8_t> batch;
     for (std::uint32_t id = 1; id <= 4000; ++id) {
         std::uint8_t bytes[ome::wire::kMaxMessageSize];
@@ -313,8 +302,8 @@ TEST(Gateway, DropsAClientThatNeverReadsItsReplies) {
         batch.insert(batch.end(), bytes, bytes + size);
     }
 
-    // Up to 64 MB of replies: far more than the operating system will buffer
-    // on the server's behalf. The send starts failing once the server hangs up.
+    // Up to 64 MB of replies, far more than the kernel will buffer. Sends start
+    // failing once the server has dropped the client.
     bool dropped = false;
     for (int round = 0; round < 700 && !dropped; ++round) {
         dropped = !stuck.send_bytes(batch.data(), batch.size());
@@ -324,7 +313,7 @@ TEST(Gateway, DropsAClientThatNeverReadsItsReplies) {
     EXPECT_TRUE(dropped);
     EXPECT_EQ(gateway->stats().slow_clients_dropped, 1u);
 
-    // Everyone else is unaffected.
+    // Other clients are unaffected.
     TcpClient healthy(gateway->port());
     Reply reply{};
     ASSERT_TRUE(healthy.send(limit(1, Side::Buy, 10000, 10)));
@@ -332,8 +321,7 @@ TEST(Gateway, DropsAClientThatNeverReadsItsReplies) {
     EXPECT_TRUE(reply.type == EventType::Accepted);
 }
 
-// The gateway can be told never to sleep, which trades processor time for
-// faster replies. It must behave identically either way.
+// Busy polling must not change behaviour.
 TEST(Gateway, BehavesTheSameWhenItNeverSleeps) {
     Gateway::Options options;
     options.busy_poll = true;
@@ -395,9 +383,7 @@ TEST(Gateway, CanBeDestroyedWithoutEverBeingStarted) {
 
 // ---- The whole path, checked against the book ---------------------------------
 
-// A realistic stream of 20,000 commands goes in over TCP, and every reply
-// that comes back is compared with what the order book produces when called
-// directly. Network, queues and threads must add nothing and lose nothing.
+// 20,000 commands over TCP, with every reply compared against a directly called book.
 TEST(Gateway, RepliesMatchTheOrderBookExactly) {
     ome::bench::WorkloadConfig config;
     config.commands = 20'000;
@@ -407,7 +393,7 @@ TEST(Gateway, RepliesMatchTheOrderBookExactly) {
     std::vector<Command> commands = workload.prefill;
     commands.insert(commands.end(), workload.commands.begin(), workload.commands.end());
 
-    // What the book says should happen.
+    // Expected events.
     std::vector<Event> expected;
     {
         OrderBook book;
@@ -419,7 +405,7 @@ TEST(Gateway, RepliesMatchTheOrderBookExactly) {
         }
     }
 
-    // The same commands as bytes on the wire.
+    // The same commands in wire format.
     std::vector<std::uint8_t> stream;
     for (const Command& command : commands) {
         const Request request{command.type,
@@ -436,8 +422,7 @@ TEST(Gateway, RepliesMatchTheOrderBookExactly) {
     const auto gateway = running_gateway();
     TcpClient client(gateway->port());
 
-    // Sending and receiving happen on separate threads, as they would in a
-    // real client; otherwise both sides could end up waiting on full buffers.
+    // Send and receive on separate threads so neither blocks on a full buffer.
     bool sent_everything = false;
     std::thread sender([&] { sent_everything = client.send_bytes(stream.data(), stream.size()); });
 

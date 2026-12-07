@@ -1,6 +1,4 @@
-// Tests for the two inter-thread queues. Every check is written once as a
-// template and run against both SpscQueue (lock-free) and MutexQueue
-// (lock-based), since they promise the same behaviour.
+// Each test is a template run against both SpscQueue and MutexQueue.
 
 #include <gtest/gtest.h>
 
@@ -23,7 +21,7 @@ void starts_empty() {
     Queue<int> queue(8);
     int value = -1;
     EXPECT_FALSE(queue.try_pop(value));
-    EXPECT_EQ(value, -1);  // a failed pop leaves the output alone
+    EXPECT_EQ(value, -1);  // untouched by a failed pop
 }
 
 template <template <typename> class Queue>
@@ -70,7 +68,7 @@ void refuses_a_push_when_full_and_accepts_again_after_a_pop() {
     }
 }
 
-// The ring has only 4 slots, so 100,000 items go round it 25,000 times.
+// 4 slots, 100,000 items: 25,000 trips round the ring.
 template <template <typename> class Queue>
 void keeps_order_while_wrapping_around_the_ring() {
     Queue<int> queue(4);
@@ -90,10 +88,8 @@ void keeps_order_while_wrapping_around_the_ring() {
 
 // ---- Two threads -----------------------------------------------------------
 
-// One thread pushes the numbers 0, 1, 2, ... and another pops them. The
-// consumer must receive every number exactly once and in order. The queue is
-// deliberately small so that it is constantly hitting full and empty, which
-// is where a faulty queue loses or repeats items.
+// One thread pushes 0, 1, 2, ... and another pops. Every value must arrive
+// exactly once and in order. The queue is small so it is constantly full or empty.
 template <template <typename> class Queue>
 void delivers_every_item_in_order_between_two_threads() {
     const std::uint64_t count = 300'000;
@@ -125,9 +121,7 @@ void delivers_every_item_in_order_between_two_threads() {
     EXPECT_FALSE(queue.try_pop(leftover));
 }
 
-// A larger item, written as several separate fields. If the consumer could
-// ever see an item before the producer had finished writing it, the fields
-// would disagree with each other.
+// A multi-field item: a torn read would leave the fields inconsistent.
 struct Record {
     std::uint64_t a, b, c, d, e, f;
 };
@@ -200,8 +194,7 @@ TEST(MutexQueue, NeverDeliversAHalfWrittenItem) {
     never_delivers_a_half_written_item<MutexQueue>();
 }
 
-// The two counters must sit on different cache lines, or the two threads
-// would slow each other down without ever touching the same variable.
+// head_ and tail_ must be on different cache lines.
 TEST(SpscQueue, IsLaidOutInWholeCacheLines) {
     EXPECT_EQ(alignof(SpscQueue<int>), ome::kCacheLineSize);
     EXPECT_EQ(sizeof(SpscQueue<int>) % ome::kCacheLineSize, 0u);

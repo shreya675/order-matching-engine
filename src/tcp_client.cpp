@@ -37,8 +37,7 @@ TcpClient::TcpClient(std::uint16_t port) {
         throw std::runtime_error("connect: " + reason);
     }
 
-    // Send each request immediately instead of letting TCP hold small writes
-    // back to combine them.
+    // Disable Nagle's algorithm.
     const int yes = 1;
     ::setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
 }
@@ -56,8 +55,7 @@ bool TcpClient::send(const wire::Request& request) {
 }
 
 bool TcpClient::send_bytes(const std::uint8_t* data, std::size_t size) {
-    // One call to send() may take only part of the data, so keep going until
-    // all of it has been handed over.
+    // send() may accept only part of the data.
     std::size_t sent = 0;
     while (sent < size) {
         const ssize_t result = ::send(fd_, data + sent, size - sent, MSG_NOSIGNAL);
@@ -97,7 +95,7 @@ bool TcpClient::receive(wire::Reply& reply, int timeout_ms) {
             wire::decode(received_.data() + decoded_, received_.size() - decoded_, reply, consumed);
         if (result == wire::DecodeResult::Ok) {
             decoded_ += consumed;
-            if (decoded_ == received_.size()) {  // everything used: start afresh
+            if (decoded_ == received_.size()) {
                 received_.clear();
                 decoded_ = 0;
             }
@@ -107,7 +105,7 @@ bool TcpClient::receive(wire::Reply& reply, int timeout_ms) {
             return false;
         }
         if (read_more(timeout_ms) <= 0) {
-            return false;  // timed out, closed, or failed before a reply arrived
+            return false;
         }
     }
 }
@@ -116,13 +114,13 @@ bool TcpClient::wait_for_close(int timeout_ms) {
     while (true) {
         const long got = read_more(timeout_ms);
         if (got == 0) {
-            return true;  // the server hung up
+            return true;  // closed by the server
         }
         if (got == kTimedOut) {
             return false;
         }
         if (got < 0) {
-            return errno == ECONNRESET;  // a reset connection also counts as closed
+            return errno == ECONNRESET;
         }
     }
 }

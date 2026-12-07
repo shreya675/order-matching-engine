@@ -1,17 +1,8 @@
-// ome_bench: measures how fast the order book processes a realistic stream
-// of commands.
+// ome_bench: throughput and per-command latency of the order book on a
+// synthetic order stream.
 //
-// It reports two things, measured separately because measuring one disturbs
-// the other:
-//
-//   Throughput  How many commands per second, timing the whole stream with a
-//               single start and stop. Repeated several times.
-//
-//   Latency     How long each individual command takes, timing every command
-//               on its own. Reported as percentiles: p50 is the typical
-//               command, p99 is the slowest 1 in 100, p99.9 the slowest 1 in
-//               1000. Reading the clock twice per command adds a small fixed
-//               cost, which is measured and printed.
+// Throughput is timed over the whole stream; latency is timed per command and
+// reported as percentiles, together with the measured cost of the timer itself.
 //
 // Usage: ome_bench [--commands N] [--depth N] [--seed N] [--runs N]
 
@@ -68,9 +59,8 @@ bool parse_number(const char* text, T& value) {
     return result.ec == std::errc() && result.ptr == end;
 }
 
-// Returns false if the arguments are invalid or --help was requested.
+// Returns false on invalid arguments or --help.
 bool parse_options(int argc, char** argv, Options& options) {
-    // Arguments come in pairs: a name, then its value.
     for (int i = 1; i < argc; i += 2) {
         const std::string name = argv[i];
         const char* value = (i + 1 < argc) ? argv[i + 1] : nullptr;
@@ -123,7 +113,6 @@ Kind kind_of(const Command& command) {
     return kLimit;
 }
 
-// Applies the prefill so a run starts from a realistically full book.
 void prefill(OrderBook& book, const Workload& workload, OrderBook::Events& events) {
     for (const Command& command : workload.prefill) {
         events.clear();
@@ -145,10 +134,7 @@ struct Summary {
     ome::bench::Checksum checksum;
 };
 
-// One untimed pass that counts what the stream contains and folds every
-// event into a checksum. Two builds that print the same checksum produced
-// exactly the same events, which is how an optimised book is shown to behave
-// identically to the original.
+// Untimed pass that collects stream statistics and the event checksum.
 Summary summarise(const Workload& workload) {
     Summary summary;
     OrderBook book;
@@ -188,9 +174,8 @@ double seconds_between(Clock::time_point start, Clock::time_point stop) {
     return std::chrono::duration<double>(stop - start).count();
 }
 
-// Times the whole measured stream with one start and one stop.
-// Returns commands per second. `events_seen` receives the number of events
-// produced, which also stops the compiler from optimising the work away.
+// Returns commands per second for one pass over the stream. `events_seen`
+// keeps the work observable so it is not optimised away.
 double measure_throughput(const Workload& workload, std::uint64_t& events_seen) {
     OrderBook book;
     OrderBook::Events events;
@@ -210,7 +195,7 @@ double measure_throughput(const Workload& workload, std::uint64_t& events_seen) 
     return static_cast<double>(workload.commands.size()) / seconds_between(start, stop);
 }
 
-using Nanoseconds = std::uint32_t;  // up to about 4.2 seconds; plenty for one command
+using Nanoseconds = std::uint32_t;  // up to ~4.2 s
 
 Nanoseconds elapsed_ns(Clock::time_point start, Clock::time_point stop) {
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start).count();
@@ -218,7 +203,7 @@ Nanoseconds elapsed_ns(Clock::time_point start, Clock::time_point stop) {
     return static_cast<Nanoseconds>(std::clamp<long long>(ns, 0, cap));
 }
 
-// Times every command individually. Returns one list of timings per kind.
+// Times every command; returns one vector of timings per command kind.
 std::array<std::vector<Nanoseconds>, kKinds> measure_latency(const Workload& workload) {
     std::array<std::vector<Nanoseconds>, kKinds> timings;
     for (std::vector<Nanoseconds>& list : timings) {
@@ -240,8 +225,7 @@ std::array<std::vector<Nanoseconds>, kKinds> measure_latency(const Workload& wor
     return timings;
 }
 
-// The cost of reading the clock twice with nothing in between. Every latency
-// figure includes roughly this much that is not the order book's doing.
+// Cost of two back-to-back clock reads, which every latency sample includes.
 Nanoseconds measure_timer_overhead() {
     std::vector<Nanoseconds> samples;
     samples.reserve(200'000);
@@ -251,10 +235,10 @@ Nanoseconds measure_timer_overhead() {
         samples.push_back(elapsed_ns(start, stop));
     }
     std::sort(samples.begin(), samples.end());
-    return samples[samples.size() / 2];  // the median
+    return samples[samples.size() / 2];  // median
 }
 
-// The value below which `percent` of the sorted timings fall (nearest rank).
+// Nearest-rank percentile of sorted samples.
 Nanoseconds percentile(const std::vector<Nanoseconds>& sorted, double percent) {
     if (sorted.empty()) {
         return 0;
@@ -266,7 +250,6 @@ Nanoseconds percentile(const std::vector<Nanoseconds>& sorted, double percent) {
 
 // ---- Printing ------------------------------------------------------------------
 
-// 1234567 -> "1,234,567"
 std::string with_commas(std::uint64_t value) {
     std::string digits = std::to_string(value);
     for (std::size_t i = digits.size(); i > 3; i -= 3) {

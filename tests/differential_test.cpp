@@ -1,13 +1,6 @@
-// Differential test: the real OrderBook is checked against a second,
-// deliberately simple implementation on long random streams of commands.
-//
-// The reference keeps every waiting order in one flat list and finds the next
-// order to trade by scanning all of them. It is far too slow for real use, but
-// it is short enough to be obviously correct. If the two ever disagree about a
-// single event, the test fails and prints the seed and step to reproduce it.
-//
-// This matters most for later phases: when the book's data structures are
-// replaced with faster ones, this test proves the behaviour did not change.
+// Differential test: OrderBook against a naive reference on long random command
+// streams. The reference keeps all resting orders in one flat list and scans it
+// for every match. Any difference in the event stream fails the test.
 
 #include <gtest/gtest.h>
 
@@ -92,7 +85,7 @@ public:
         }
 
         if (new_price == order->price && new_quantity <= order->quantity) {
-            order->quantity = new_quantity;  // arrival unchanged: keeps its place
+            order->quantity = new_quantity;  // keeps its place
             out.push_back(about(EventType::Modified, *order));
             return true;
         }
@@ -166,8 +159,7 @@ private:
         }
     }
 
-    // Of all waiting orders `incoming` is allowed to trade with, the one with
-    // the best price, and the earliest arrival among equal prices.
+    // Best-priced order `incoming` may trade with; earliest arrival on ties.
     Orders::iterator next_to_trade_with(const WaitingOrder& incoming, OrderType type) {
         auto best = waiting_.end();
         for (auto order = waiting_.begin(); order != waiting_.end(); ++order) {
@@ -188,10 +180,9 @@ private:
         return best;
     }
 
-    // For two waiting orders on the same side: does `a` get filled before `b`?
+    // True if `a` is filled before `b` (same side).
     static bool trades_before(const WaitingOrder& a, const WaitingOrder& b) {
         if (a.price != b.price) {
-            // The cheapest seller goes first; the highest-paying buyer goes first.
             return a.side == Side::Sell ? a.price < b.price : a.price > b.price;
         }
         return a.arrival < b.arrival;
@@ -218,10 +209,9 @@ private:
 
 // ---- Random commands -------------------------------------------------------
 
-// Prices stay in a narrow range so that orders cross often, and now and then a
-// command is deliberately bad (zero quantity, a price of zero or above the
-// book's price band, a reused or unknown ID) so the rejection paths are
-// exercised as well.
+// Prices stay in a narrow range so orders cross often. Some commands are
+// deliberately invalid (zero quantity, out-of-band price, duplicate or unknown
+// ID) to exercise the reject paths.
 class CommandGenerator {
 public:
     explicit CommandGenerator(unsigned seed) : rng_(seed) {}
@@ -250,8 +240,7 @@ private:
     unsigned pick(unsigned bound) { return static_cast<unsigned>(rng_() % bound); }
 
     Command new_order(OrderType type) {
-        // Usually a fresh ID; sometimes an old one, which is a duplicate if
-        // that order is still waiting.
+        // Occasionally reuse an old ID.
         const bool reuse = next_id_ > 1 && pick(25) == 0;
         const OrderId id = reuse ? 1 + pick(static_cast<unsigned>(next_id_ - 1)) : next_id_++;
         const Side side = pick(2) == 0 ? Side::Buy : Side::Sell;
@@ -339,8 +328,7 @@ TEST(Differential, MatchesReferenceOnRandomCommandStreams) {
             ASSERT_EQ(book.order_count(), reference.order_count())
                 << "seed " << seed << ", step " << step;
 
-            // The book must never be left crossed: if a bid is at or above an
-            // ask, those two orders should already have traded.
+            // The book must never be left crossed.
             const auto bid = book.best_bid();
             const auto ask = book.best_ask();
             if (bid && ask) {
@@ -348,7 +336,7 @@ TEST(Differential, MatchesReferenceOnRandomCommandStreams) {
             }
         }
 
-        // At the end of each stream, compare everything that can be queried.
+        // Compare all queryable state at the end of each stream.
         ASSERT_TRUE(book.best_bid() == reference.best_price(Side::Buy)) << "seed " << seed;
         ASSERT_TRUE(book.best_ask() == reference.best_price(Side::Sell)) << "seed " << seed;
         for (Price price = 9990; price <= 10010; ++price) {

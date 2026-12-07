@@ -10,26 +10,22 @@ namespace ome::bench {
 
 namespace {
 
-// Every generated price stays inside this band.
+// Price band for generated orders.
 constexpr Price kMinPrice = 9'000;
 constexpr Price kMaxPrice = 11'000;
 
-// The fair value wanders inside a narrower band, leaving room on either side
-// for orders placed far from the market.
+// The fair value stays inside a narrower band.
 constexpr Price kMinFairValue = 9'400;
 constexpr Price kMaxFairValue = 10'600;
 
-// What the generator remembers about an order it believes is still waiting.
 struct LiveOrder {
     OrderId id;
     Side side;
     Price price;
 };
 
-// To issue realistic cancels and modifies, the generator has to know which
-// orders are still waiting and where the market currently is. It finds out
-// the honest way: it runs its own OrderBook while generating and watches what
-// happens to each order.
+// The generator runs its own OrderBook so that cancels and modifies target
+// orders that are actually resting.
 class Generator {
 public:
     explicit Generator(const WorkloadConfig& config)
@@ -38,7 +34,6 @@ public:
     Workload run(std::size_t commands) {
         Workload workload;
 
-        // Fill the book with passive orders until it reaches the target depth.
         workload.prefill.reserve(target_depth_);
         while (live_.size() < target_depth_) {
             workload.prefill.push_back(record(passive_limit()));
@@ -73,9 +68,7 @@ private:
         return passive_limit();
     }
 
-    // About 40% of commands are cancels when the book is at its target depth.
-    // The rate rises when the book is deeper and falls when it is thinner,
-    // which holds the depth steady without any hard limit.
+    // About 40% cancels at the target depth; more when deeper, fewer when thinner.
     std::uint64_t cancels_per_thousand() const {
         if (live_.empty()) {
             return 0;
@@ -84,10 +77,7 @@ private:
         return std::min<std::uint64_t>(rate, 800);
     }
 
-    // The fair value is what the instrument is "really" worth at this moment.
-    // It moves one tick up or down on about one command in a hundred. Traders
-    // quote around it and aggressive traders push the book towards it, so the
-    // prices in the book follow it with a short lag.
+    // One-tick random walk, on about 1 command in 100.
     void drift() {
         if (pick(100) != 0) {
             return;
@@ -98,16 +88,14 @@ private:
 
     // ---- Building each kind of command -------------------------------------
 
-    // A buy priced below the lowest seller, or a sell priced above the highest
-    // buyer, so it waits in the book instead of trading.
+    // Priced so that it rests.
     Command passive_limit() {
         const Side side = random_side();
         return Command{CommandType::New, next_id_++,          side,
                        OrderType::Limit, passive_price(side), 1 + pick(100)};
     }
 
-    // Priced at or through the best price on the other side, so it trades
-    // immediately, reaching up to three ticks into the book.
+    // Priced at or up to three ticks through the opposite best, so it trades.
     Command aggressive_ioc() {
         const Side side = aggressive_side();
         const Price reach = static_cast<Price>(pick(4));
@@ -122,15 +110,13 @@ private:
     }
 
     Command cancel() {
-        // One cancel in a hundred targets an old ID that has probably already
-        // traded or been cancelled, as happens when a cancel arrives too late.
+        // 1 in 100 cancels targets a stale ID.
         const bool stale = pick(100) == 0;
         const OrderId id = stale ? 1 + pick(next_id_ - 1) : random_live().id;
         return Command{CommandType::Cancel, id, Side::Buy, OrderType::Limit, 0, 0};
     }
 
-    // Half of modifies only change the quantity at the same price. The other
-    // half move the order to a new price.
+    // Half change only the quantity; the rest also move the price.
     Command modify() {
         const LiveOrder order = random_live();
         const Price price = (pick(2) == 0) ? order.price : passive_price(order.side);
@@ -138,10 +124,8 @@ private:
                        OrderType::Limit,    price,    1 + pick(50)};
     }
 
-    // A passive order is priced on its own side of the fair value (buyers
-    // below it, sellers above it) and never through the other side's best
-    // price, so it waits rather than trades. Some sit close to the market and
-    // the rest are spread over a wide range of prices, as in a real book.
+    // On its own side of the fair value and never through the opposite best.
+    // 40% are placed near the market, the rest further out.
     Price passive_price(Side side) {
         const bool near_market = pick(100) < 40;
         const Price distance = 1 + static_cast<Price>(near_market ? pick(25) : pick(250));
@@ -150,8 +134,7 @@ private:
         return in_band(price);
     }
 
-    // Aggressive traders mostly push the book towards the fair value: when the
-    // book is priced below it they mostly buy, and when above they mostly sell.
+    // Biased towards pushing the book to the fair value.
     Side aggressive_side() {
         const Price twice_mid = best_bid_ + best_ask_;
         const Price twice_fair = 2 * fair_value_;
@@ -168,13 +151,11 @@ private:
 
     // ---- Tracking the book --------------------------------------------------
 
-    // Runs the command on the generator's own book, updates what the generator
-    // knows from the result, and hands the command back.
+    // Applies the command to the generator's book and updates its view of live orders.
     Command record(const Command& command) {
         events_.clear();
         apply(book_, command, events_);
 
-        // Any waiting order that was completely filled is no longer live.
         for (const Event& event : events_) {
             if (event.type == EventType::Trade && !book_.contains(event.resting_id)) {
                 forget(event.resting_id);
@@ -189,8 +170,7 @@ private:
             forget(command.id);
         }
 
-        // Remember where the market is. If one side has emptied out, keep its
-        // last known price so new orders still have something to aim at.
+        // Keep the last known price for a side that has emptied.
         best_bid_ = book_.best_bid().value_or(best_bid_);
         best_ask_ = book_.best_ask().value_or(best_ask_);
         return command;
@@ -199,14 +179,14 @@ private:
     void remember(const LiveOrder& order) {
         const auto found = position_.find(order.id);
         if (found != position_.end()) {
-            live_[found->second] = order;  // a modify changed its price
+            live_[found->second] = order;  // price changed by a modify
             return;
         }
         position_[order.id] = live_.size();
         live_.push_back(order);
     }
 
-    // Removes an order in O(1) by moving the last one into its slot.
+    // Swap-and-pop removal.
     void forget(OrderId id) {
         const auto found = position_.find(id);
         if (found == position_.end()) {
@@ -223,9 +203,8 @@ private:
 
     // ---- Random helpers ----------------------------------------------------
 
-    // The standard library's distribution classes may give different numbers
-    // on different compilers. Plain remainder on the raw generator output does
-    // not, which keeps a seed's stream identical everywhere.
+    // rng() % bound instead of std::uniform_int_distribution, whose output is
+    // implementation-defined.
     std::uint64_t pick(std::uint64_t bound) { return rng_() % bound; }
 
     Side random_side() { return pick(2) == 0 ? Side::Buy : Side::Sell; }
@@ -236,8 +215,7 @@ private:
     std::size_t target_depth_;
     OrderId next_id_ = 1;
 
-    // The best prices in the book after the latest command. They start one
-    // tick either side of Rs 100.00.
+    // Latest best prices; they start one tick either side of 10,000.
     Price best_bid_ = 9'999;
     Price best_ask_ = 10'001;
     Price fair_value_ = 10'000;

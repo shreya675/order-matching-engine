@@ -9,8 +9,7 @@ constexpr std::uint8_t kTypeCancel = 'C';
 constexpr std::uint8_t kTypeModify = 'M';
 constexpr std::uint8_t kTypeEvent = 'E';
 
-// The numbers written on the wire are the enum values themselves, so the
-// documented protocol depends on these never changing.
+// Enum values are written to the wire as-is.
 static_assert(static_cast<int>(Side::Buy) == 0 && static_cast<int>(Side::Sell) == 1);
 static_assert(static_cast<int>(OrderType::Limit) == 0 &&
               static_cast<int>(OrderType::ImmediateOrCancel) == 1 &&
@@ -27,10 +26,8 @@ static_assert(static_cast<int>(RejectReason::None) == 0 &&
               static_cast<int>(RejectReason::UnknownOrder) == 4);
 
 // ---- Little-endian reads and writes ----------------------------------------
-//
-// Fields are written one byte at a time rather than by copying a struct onto
-// the wire. That keeps the format independent of how the compiler lays out
-// structs (padding, alignment) and of the byte order of the machine.
+// Fields are encoded byte by byte, independent of struct layout and host
+// byte order.
 
 void put_u16(std::uint8_t* at, std::uint16_t value) {
     at[0] = static_cast<std::uint8_t>(value & 0xFF);
@@ -59,8 +56,7 @@ void put_header(std::uint8_t* out, std::size_t length, std::uint8_t type) {
     out[3] = 0;
 }
 
-// Reads the header and checks it against `size`. On Ok, `length` and `type`
-// describe a message that has fully arrived.
+// Validates the header against `size`. On Ok the whole message has arrived.
 DecodeResult read_header(const std::uint8_t* data, std::size_t size, std::size_t& length,
                          std::uint8_t& type) {
     if (size < kHeaderSize) {
@@ -109,9 +105,7 @@ DecodeResult decode(const std::uint8_t* data, std::size_t size, Request& request
         return DecodeResult::NeedMoreData;
     }
 
-    // The type decides the only length that is valid for it. Checking this
-    // before waiting for more data means a bad header is rejected at once
-    // instead of stalling the connection.
+    // Each type has exactly one valid length, so a bad header fails immediately.
     std::size_t expected = 0;
     switch (type) {
         case kTypeNewOrder:

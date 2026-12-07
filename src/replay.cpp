@@ -10,8 +10,7 @@ namespace ome {
 
 namespace {
 
-// Splits a line into whitespace-separated words. A trailing '\r' (from files
-// saved with Windows line endings) counts as whitespace and is dropped.
+// Splits on whitespace. A trailing '\r' is treated as whitespace.
 std::vector<std::string> split_words(const std::string& line) {
     std::vector<std::string> words;
     std::istringstream stream(line);
@@ -22,8 +21,7 @@ std::vector<std::string> split_words(const std::string& line) {
     return words;
 }
 
-// Strict number parsing: the whole word must be a number that fits in T.
-// Unlike `stream >> value`, this refuses "-5" for unsigned types and "12abc".
+// Strict parse: the whole word must be a number that fits in T.
 template <typename T>
 bool parse_number(const std::string& word, T& value) {
     const char* first = word.data();
@@ -173,7 +171,7 @@ std::string format_event(const Event& event) {
 
 ReplayStats replay(std::istream& in, std::ostream& out, OrderBook& book) {
     ReplayStats stats;
-    OrderBook::Events events;  // reused for every command
+    OrderBook::Events events;
     std::string line;
     std::size_t line_number = 0;
 

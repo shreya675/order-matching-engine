@@ -1,9 +1,7 @@
-// ome_send: a small client for ome_gateway. It reads commands in the same
-// text format as ome_replay, sends each one to the server in the binary
-// protocol, and prints every event the server sends back.
+// ome_send: reads text commands, sends them to ome_gateway and prints the replies.
 //
 //   ome_send --port 9000 tests/data/basic_scenario.txt
-//   ome_send --port 9000                (reads commands from standard input)
+//   ome_send --port 9000                (reads from stdin)
 
 #include <charconv>
 #include <cstdint>
@@ -22,8 +20,7 @@
 
 namespace {
 
-// The protocol carries 32-bit fields. Returns nothing if the command has a
-// value that does not fit.
+// Returns nullopt if a value does not fit the protocol's 32-bit fields.
 std::optional<ome::wire::Request> to_request(const ome::Command& command) {
     const auto max_u32 = std::numeric_limits<std::uint32_t>::max();
     const auto max_i32 = std::numeric_limits<std::int32_t>::max();
@@ -85,13 +82,11 @@ int main(int argc, char** argv) {
     try {
         ome::TcpClient client(port);
 
-        // Replies are printed by a second thread while this one sends, so
-        // that neither side is left waiting on the other.
+        // Replies are printed on a second thread so sending never blocks on reading.
         std::size_t replies = 0;
         std::thread printer([&] {
             ome::wire::Reply reply{};
-            // The wait is long because the server closes the connection when
-            // everything has been answered, which ends the loop.
+            // The server closes the connection once everything has been answered.
             while (client.receive(reply, 30'000)) {
                 std::cout << ome::format_event(to_event(reply)) << "\n";
                 ++replies;
@@ -121,8 +116,7 @@ int main(int argc, char** argv) {
             sent += connected ? 1u : 0u;
         }
 
-        // "Nothing more to send." The server answers everything it was given
-        // and then closes the connection, which ends the printer thread.
+        // Half-close; the server replies to everything and then closes.
         client.finish_sending();
         printer.join();
 

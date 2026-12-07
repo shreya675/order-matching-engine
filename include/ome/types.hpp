@@ -6,10 +6,7 @@ namespace ome {
 
 using OrderId = std::uint64_t;
 
-// Prices are whole numbers of "ticks" (the smallest price step), never
-// floating point. With a tick of one paisa, Rs 100.50 is stored as 10050.
-// Integers compare exactly, so two orders at "the same price" always land
-// on the same price level. Floating point cannot promise that.
+// Prices are integer ticks (1 tick = 1 paisa), so Rs 100.50 is 10050.
 using Price = std::int64_t;
 
 using Quantity = std::uint64_t;
@@ -17,12 +14,11 @@ using Quantity = std::uint64_t;
 enum class Side : std::uint8_t { Buy, Sell };
 
 enum class OrderType : std::uint8_t {
-    Limit,              // trade what it can at its price or better, then wait in the book
-    ImmediateOrCancel,  // trade what it can at its price or better, cancel the rest
-    Market,             // trade what it can at any price, cancel the rest
+    Limit,              // rests in the book if not fully filled
+    ImmediateOrCancel,  // fills what it can at its limit, cancels the rest
+    Market,             // fills at any price, cancels the rest
 };
 
-// A request to place an order.
 struct NewOrder {
     OrderId id;
     Side side;
@@ -31,34 +27,29 @@ struct NewOrder {
     Quantity quantity;
 };
 
-// An order waiting in the book.
+// A resting order.
 struct Order {
     OrderId id;
     Side side;
     Price price;
-    Quantity quantity;  // what is still unfilled
+    Quantity quantity;  // remaining
 };
 
-// ---- Events ----------------------------------------------------------------
-//
-// Everything the book does is reported as an Event, in the order it happened.
-// Which fields carry meaning depends on the type:
-//
-//   Accepted   order_id, side, price (0 for market), quantity as submitted
+// Event fields by type:
+//   Accepted   order_id, side, price (0 for market), quantity
 //   Rejected   order_id, reason
-//   Trade      order_id = incoming order, resting_id = order it matched,
-//              side = incoming order's side, price = trade price, quantity = fill size
-//   Cancelled  order_id, side, price, quantity = unfilled amount removed
-//   Modified   order_id, side, price = new price, quantity = new unfilled amount
+//   Trade      order_id (incoming), resting_id, side (incoming), price, quantity
+//   Cancelled  order_id, side, price, quantity (unfilled amount removed)
+//   Modified   order_id, side, price, quantity (new values)
 
 enum class EventType : std::uint8_t { Accepted, Rejected, Trade, Cancelled, Modified };
 
 enum class RejectReason : std::uint8_t {
     None,
     ZeroQuantity,
-    InvalidPrice,  // limit price outside the book's price band (zero and below always are)
-    DuplicateId,   // an order with this ID is already waiting in the book
-    UnknownOrder,  // cancel or modify of an order that is not in the book
+    InvalidPrice,  // outside the price band
+    DuplicateId,   // ID already in the book
+    UnknownOrder,  // cancel/modify of an ID not in the book
 };
 
 struct Event {

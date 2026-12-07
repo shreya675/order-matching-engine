@@ -1,10 +1,7 @@
 // ome_gateway: runs the matching engine as a TCP server until interrupted.
 //
-//   ome_gateway --port 9000            accept connections from this machine
-//   ome_gateway --port 9000 --public   accept connections from the network
-//
-// Stop it with Ctrl+C. The protocol is described in include/ome/wire.hpp, and
-// ome_send is a small client for it.
+//   ome_gateway --port 9000            loopback only
+//   ome_gateway --port 9000 --public   all interfaces
 
 #include <signal.h>
 
@@ -39,9 +36,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Ctrl+C and "kill" normally end the program on the spot. Blocking them
-    // here, before any thread is started, lets this thread collect them with
-    // sigwait below and shut the server down in an orderly way.
+    // Block the signals before starting any thread, then wait for them with sigwait.
     sigset_t stop_signals;
     sigemptyset(&stop_signals);
     sigaddset(&stop_signals, SIGINT);

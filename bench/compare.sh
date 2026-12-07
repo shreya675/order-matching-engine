@@ -1,31 +1,20 @@
 #!/usr/bin/env bash
 #
-# Benchmarks several versions of the engine side by side.
+# Benchmarks several commits side by side.
 #
-# A single benchmark run on a laptop is noisy: the same program can differ by
-# 20% from one run to the next depending on temperature and what else is
-# running. Comparing a number measured today with one measured yesterday is
-# therefore unreliable. This script removes most of that noise by:
+# Each version is built from Git history with the same settings, the versions
+# are run in turn for several rounds, and the median of each figure is
+# reported. All versions must print the same event checksum.
 #
-#   1. rebuilding each version from Git history, with identical settings;
-#   2. running the versions in turn, round after round, so they all see the
-#      same conditions;
-#   3. reporting the median across rounds for every figure.
+#   bash bench/compare.sh                         # default versions, 5 rounds
+#   ROUNDS=9 bash bench/compare.sh                # more rounds
+#   bash bench/compare.sh old=abc1234 new=HEAD    # any commits
 #
-# It also checks that every version prints the same checksum, which proves
-# they all produced exactly the same trades.
-#
-# Usage, from the project folder:
-#
-#   bash bench/compare.sh                 # the versions listed below, 5 rounds
-#   ROUNDS=9 bash bench/compare.sh        # more rounds for steadier figures
-#   bash bench/compare.sh old=abc1234 new=HEAD    # any commits you like
-#
-# The summary is printed and also saved to bench/results/comparison.md.
+# The summary is also written to bench/results/comparison.md.
 
 set -euo pipefail
 
-# label=commit, oldest first. The first one is the baseline for "vs baseline".
+# label=commit, oldest first. The first entry is the baseline.
 DEFAULT_VERSIONS=(
     "baseline=e8b1dc4"
     "order-pool=0991e3c"
@@ -51,8 +40,7 @@ for version in "${VERSIONS[@]}"; do
     commit="${version#*=}"
     LABELS+=("$label")
 
-    # Each version is unpacked and built outside the project folder, so
-    # nothing here is touched and the builds do not interfere.
+    # Build each version outside the working tree.
     mkdir -p "$WORK/$label/source"
     git archive "$commit" | tar -x -C "$WORK/$label/source"
     git rev-parse --short "$commit" > "$WORK/$label/commit"

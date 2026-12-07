@@ -53,8 +53,7 @@ TEST(Wire, MessagesHaveTheirDocumentedSizes) {
         24u);
 }
 
-// The byte layout is the protocol. If this test has to change, every existing
-// client stops working, so it pins the format down exactly.
+// Pins the wire format byte for byte.
 TEST(Wire, NewOrderHasTheDocumentedByteLayout) {
     const Request request{CommandType::New,  0x01020304, Side::Sell,
                           OrderType::Market, 0x0A0B0C0D, 0x11223344};
@@ -150,9 +149,7 @@ TEST(Wire, RejectReasonSurvivesARoundTrip) {
 
 // ---- Data that arrives in pieces -------------------------------------------
 
-// TCP may deliver any prefix of a message first. Every prefix shorter than
-// the whole message must be reported as "wait for more", never as an error
-// and never as a complete message.
+// Every proper prefix of a message must decode as NeedMoreData.
 TEST(Wire, EveryIncompletePrefixAsksForMoreData) {
     const std::vector<std::uint8_t> whole = bytes_of(new_order());
     for (std::size_t length = 0; length < whole.size(); ++length) {
@@ -214,9 +211,7 @@ TEST(Wire, RejectsALengthThatDoesNotMatchTheType) {
     EXPECT_TRUE(decode_request(too_long, decoded, consumed) == DecodeResult::Malformed);
 }
 
-// A bad header must be refused as soon as the header has arrived. Otherwise a
-// client could claim a huge length and leave the server waiting forever for
-// bytes that never come.
+// A bad header is rejected as soon as it arrives, without waiting for a body.
 TEST(Wire, RejectsABadHeaderWithoutWaitingForTheBody) {
     const std::vector<std::uint8_t> header_only = {0xFF, 0xFF, 'N', 0};
     Request decoded{};

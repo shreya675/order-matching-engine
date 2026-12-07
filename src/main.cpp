@@ -1,5 +1,4 @@
-// A small walkthrough of the order book. It builds a book, then sends in a
-// few orders of different kinds and prints every event the book reports.
+// ome_demo: a short scripted walkthrough of the order book.
 
 #include <iomanip>
 #include <iostream>
@@ -16,7 +15,6 @@ using ome::OrderBook;
 using ome::OrderType;
 using ome::Side;
 
-// Prices are stored in paise (ticks). Show them as rupees.
 std::string rupees(ome::Price ticks) {
     std::ostringstream out;
     out << ticks / 100 << '.' << std::setw(2) << std::setfill('0') << ticks % 100;
@@ -31,7 +29,6 @@ void print_top(const OrderBook& book) {
               << "   orders waiting: " << book.order_count() << "\n\n";
 }
 
-// Prints the events from one step, then empties the list for the next step.
 void print_events(const std::string& heading, OrderBook::Events& events, const OrderBook& book) {
     std::cout << heading << "\n";
     for (const ome::Event& event : events) {
@@ -47,11 +44,10 @@ int main() {
     OrderBook book;
     OrderBook::Events events;
 
-    // Buyers.
     book.submit({1, Side::Buy, OrderType::Limit, 10000, 50}, events);
     book.submit({2, Side::Buy, OrderType::Limit, 10000, 30}, events);
     book.submit({3, Side::Buy, OrderType::Limit, 9950, 40}, events);
-    // Sellers. Orders 4 and 5 are at the same price; 4 arrived first.
+    // Orders 4 and 5 share a price; 4 arrived first.
     book.submit({4, Side::Sell, OrderType::Limit, 10050, 40}, events);
     book.submit({5, Side::Sell, OrderType::Limit, 10050, 25}, events);
     book.submit({6, Side::Sell, OrderType::Limit, 10100, 60}, events);

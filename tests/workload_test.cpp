@@ -1,7 +1,4 @@
-// Checks that the benchmark's order generator produces the kind of stream it
-// claims to. If the generator were broken (for example, if nothing ever
-// traded, or the book emptied out), the benchmark numbers would be measuring
-// the wrong thing without anyone noticing.
+// Sanity checks on the benchmark workload generator.
 
 #include "workload.hpp"
 
@@ -45,7 +42,6 @@ bool same_commands(const std::vector<Command>& a, const std::vector<Command>& b)
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), same_command);
 }
 
-// What happened when a workload was run through a fresh book.
 struct Outcome {
     std::size_t depth_after_prefill = 0;
     std::size_t min_depth = 0;
@@ -57,7 +53,7 @@ struct Outcome {
     std::size_t market = 0;
     std::size_t cancel = 0;
     std::size_t modify = 0;
-    std::set<Price> trade_prices;  // every distinct price a trade happened at
+    std::set<Price> trade_prices;  // distinct trade prices
 };
 
 Outcome run(const Workload& workload) {
@@ -131,7 +127,7 @@ TEST(Workload, PrefillBringsTheBookToTheTargetDepth) {
 TEST(Workload, BookDepthStaysNearTheTarget) {
     const Outcome outcome = run(ome::bench::generate_workload(small_config()));
 
-    // Never close to empty, never far above the target of 1,000.
+    // Depth stays near the target of 1,000.
     EXPECT_GT(outcome.min_depth, 500u);
     EXPECT_LT(outcome.max_depth, 1'500u);
 }
@@ -140,11 +136,10 @@ TEST(Workload, ContainsEveryKindOfCommandInSensibleProportions) {
     const Outcome outcome = run(ome::bench::generate_workload(small_config()));
     const double total = 60'000.0;
 
-    // Passive limit orders and cancels dominate, as in real order flow.
+    // Passive limits and cancels dominate.
     EXPECT_GT(static_cast<double>(outcome.limit) / total, 0.30);
     EXPECT_GT(static_cast<double>(outcome.cancel) / total, 0.25);
 
-    // The smaller categories are all present.
     EXPECT_GT(static_cast<double>(outcome.modify) / total, 0.02);
     EXPECT_GT(static_cast<double>(outcome.ioc) / total, 0.02);
     EXPECT_GT(static_cast<double>(outcome.market) / total, 0.01);
@@ -153,19 +148,17 @@ TEST(Workload, ContainsEveryKindOfCommandInSensibleProportions) {
 TEST(Workload, OrdersActuallyTradeAndFewAreRejected) {
     const Outcome outcome = run(ome::bench::generate_workload(small_config()));
 
-    // Trades must be common, or the benchmark would not exercise matching.
+    // Trades must be common enough to exercise matching.
     EXPECT_GT(outcome.trades, 3'000u);
 
-    // Only the deliberately late cancels should be refused: around 1 in 250
-    // commands. Allow a wide margin, but far below "most cancels miss".
+    // Only the stale cancels should be rejected (about 1 in 250 commands).
     EXPECT_LT(outcome.rejects, 1'200u);
 }
 
 TEST(Workload, MarketPriceMovesSoTradesHappenAtManyPrices) {
     const Outcome outcome = run(ome::bench::generate_workload(small_config()));
 
-    // If the price never moved, every trade would be at one or two prices and
-    // the book would never have to create or remove its best price level.
+    // The price has to move, so that best levels are created and removed.
     EXPECT_GT(outcome.trade_prices.size(), 10u);
 }
 

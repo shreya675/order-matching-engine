@@ -93,7 +93,6 @@ TEST(OrderIndex, DoesNotGrowWhileEntriesAreReplacedOneForOne) {
     }
     const std::size_t capacity = index.capacity();
 
-    // The book's steady state: an old order leaves, a new one arrives.
     for (OrderId id = 1'001; id <= 100'000; ++id) {
         index.erase(id - 1'000);
         index.insert(id, 1);
@@ -103,18 +102,14 @@ TEST(OrderIndex, DoesNotGrowWhileEntriesAreReplacedOneForOne) {
     EXPECT_EQ(index.capacity(), capacity);
 }
 
-// The delicate part of this table is erasing: entries are slid back to close
-// the gap, and a mistake there makes some other entry impossible to find.
-// This test runs a long random mix of inserts and erases and checks, after
-// every step, that the table agrees with std::unordered_map about everything.
+// Random inserts and erases checked against std::unordered_map after every step.
 TEST(OrderIndex, MatchesUnorderedMapOnRandomInsertsAndErases) {
     for (unsigned seed = 1; seed <= 20; ++seed) {
         std::mt19937_64 rng(seed);
         OrderIndex index;
         std::unordered_map<OrderId, OrderIndex::Slot> reference;
 
-        // A small range of IDs forces frequent collisions and re-use. Even
-        // seeds use consecutive IDs, odd seeds use widely spaced ones.
+        // A small ID range forces collisions; even seeds use dense IDs, odd seeds sparse ones.
         const OrderId id_range = 400;
         const OrderId spacing = (seed % 2 == 0) ? 1 : 0x100000001ULL;
 

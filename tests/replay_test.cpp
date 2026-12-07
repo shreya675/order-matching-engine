@@ -16,13 +16,11 @@ using ome::Side;
 
 namespace {
 
-// OME_TEST_DATA_DIR is set by CMake to the tests/data folder.
 std::string data_path(const std::string& name) {
     return std::string(OME_TEST_DATA_DIR) + "/" + name;
 }
 
-// Reads every line, dropping a trailing '\r' so files saved with Windows
-// line endings compare equal to output produced on Linux.
+// Drops a trailing '\r' so CRLF files compare equal.
 std::vector<std::string> read_lines(std::istream& in) {
     std::vector<std::string> lines;
     std::string line;
@@ -179,7 +177,6 @@ TEST(Replay, ScenarioFileProducesExactlyTheExpectedEvents) {
         EXPECT_EQ(actual[i], expected[i]) << "event line " << (i + 1);
     }
 
-    // The scenario ends with a single sell order left in the book.
     EXPECT_EQ(book.order_count(), 1u);
     EXPECT_EQ(book.volume_at(Side::Sell, 10200), 10u);
     EXPECT_FALSE(book.best_bid().has_value());
@@ -205,7 +202,7 @@ TEST(Replay, ReportsInvalidLinesAndKeepsGoing) {
     const std::vector<std::string> expected = {
         "ACCEPTED id=1 side=BUY price=10000 qty=10",
         "INVALID line=2",
-        // A negative price is well-formed text; the book is what refuses it.
+        // A negative price parses; the book rejects it.
         "REJECTED id=2 reason=INVALID_PRICE",
         "CANCELLED id=1 qty=10",
     };

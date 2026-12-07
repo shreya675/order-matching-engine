@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Order matching engine, live in your browser</title>
+<meta name="description" content="A C++ limit order book and matching engine compiled to WebAssembly. Place orders against a simulated market and watch them match.">
+<meta name="theme-color" content="#0e1730">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Order matching engine, live in your browser">
+<meta property="og:description" content="A C++ limit order book and matching engine compiled to WebAssembly. Place orders against a simulated market and watch them match.">
+<meta property="og:url" content="https://shreya675.github.io/order-matching-engine/">
+<meta property="og:image" content="https://shreya675.github.io/order-matching-engine/preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%230e1730'/%3E%3Crect x='8' y='3' width='5' height='4' fill='%23e2573f'/%3E%3Crect x='3' y='9' width='5' height='4' fill='%234d8bf0'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo+Black&family=Fira+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="page">
+
+<nav class="topbar" aria-label="Project">
+  <span class="wordmark">
+    <svg viewBox="0 0 16 16" width="22" height="22" aria-hidden="true"><rect width="16" height="16" rx="3" fill="#0e1730"/><rect x="8" y="3" width="5" height="4" fill="#e2573f"/><rect x="3" y="9" width="5" height="4" fill="#4d8bf0"/></svg>
+    Order Matching Engine
+  </span>
+  <span class="topbar-links">
+    <a href="https://github.com/shreya675/order-matching-engine#readme">How it was built</a>
+    <a href="https://github.com/shreya675/order-matching-engine">Source on GitHub</a>
+  </span>
+</nav>
+
+<header class="masthead">
+  <h1>A stock exchange&rsquo;s matching engine, running in this tab</h1>
+  <p class="lede">The order book below is real C++ compiled to WebAssembly, the same code as the
+  project&rsquo;s native build. Simulated traders keep the market moving. Place an order and
+  watch the engine match it.</p>
+</header>
+
+<p id="load-status" class="load-status" role="status">Loading the engine&hellip;</p>
+
+<main id="app" class="desk" hidden>
+
+  <section class="ticket sheet" aria-labelledby="ticket-heading">
+    <h2 id="ticket-heading">Place an order</h2>
+    <form id="order-form" novalidate>
+      <div class="side-switch" role="radiogroup" aria-label="Buy or sell">
+        <label class="side-option buy"><input type="radio" name="side" value="0" checked><span>Buy</span></label>
+        <label class="side-option sell"><input type="radio" name="side" value="1"><span>Sell</span></label>
+      </div>
+
+      <label class="field">
+        <span class="field-name">Order type</span>
+        <select id="order-type" name="type">
+          <option value="0">Limit</option>
+          <option value="2">Market</option>
+          <option value="1">Immediate or cancel</option>
+        </select>
+      </label>
+      <p id="type-help" class="hint"></p>
+
+      <div class="field-row">
+        <label class="field">
+          <span class="field-name">Price (&#8377;)</span>
+          <input id="order-price" name="price" type="number" inputmode="decimal" step="0.01" autocomplete="off">
+        </label>
+        <label class="field">
+          <span class="field-name">Quantity</span>
+          <input id="order-quantity" name="quantity" type="number" inputmode="numeric" step="1" value="50" autocomplete="off">
+        </label>
+      </div>
+
+      <button id="place-button" class="place buy" type="submit">Place buy order</button>
+    </form>
+    <p id="order-result" class="order-result" role="status" aria-live="polite"></p>
+
+    <div class="mine-block">
+      <h2 id="mine-heading">Your waiting orders</h2>
+      <ul id="my-orders" class="my-orders" aria-labelledby="mine-heading"></ul>
+      <p id="my-orders-empty" class="hint">A limit order that does not trade straight away waits
+      in the book and is listed here.</p>
+    </div>
+  </section>
+
+  <section class="book" aria-labelledby="book-heading">
+    <div class="book-head">
+      <h2 id="book-heading">Order book</h2>
+      <p class="hint">Prices in rupees. Click a price to use it in your order.</p>
+    </div>
+    <div class="board">
+      <table class="ladder" id="ladder">
+        <thead>
+          <tr>
+            <th scope="col" class="num count">Orders</th>
+            <th scope="col" class="num">Buyers want</th>
+            <th scope="col" class="price-head">Price</th>
+            <th scope="col">Sellers offer</th>
+            <th scope="col" class="count">Orders</th>
+          </tr>
+        </thead>
+        <tbody id="ask-rows"></tbody>
+        <tbody>
+          <tr class="spread-band">
+            <td class="count"></td>
+            <td class="band-spread"><span class="band-label">Spread</span> <span id="spread">&ndash;</span></td>
+            <td class="last"><span class="band-label">Last trade</span><span class="last-line"><span id="last-price">&ndash;</span><span id="last-move" aria-hidden="true"></span></span></td>
+            <td><span id="order-count">0</span> <span class="band-label">orders waiting</span></td>
+            <td class="count"></td>
+          </tr>
+        </tbody>
+        <tbody id="bid-rows"></tbody>
+      </table>
+    </div>
+
+    <div class="market-controls">
+      <span class="field-name" id="pace-label">Simulated traders</span>
+      <div class="pace" role="radiogroup" aria-labelledby="pace-label">
+        <label><input type="radio" name="pace" value="0"><span>Paused</span></label>
+        <label><input type="radio" name="pace" value="2"><span>Slow</span></label>
+        <label><input type="radio" name="pace" value="8" checked><span>Normal</span></label>
+        <label><input type="radio" name="pace" value="80"><span>Fast</span></label>
+      </div>
+      <button id="reset-button" type="button" class="quiet">Start a new market</button>
+    </div>
+  </section>
+
+  <section class="trades" aria-labelledby="trades-heading">
+    <h2 id="trades-heading">Trades</h2>
+    <dl class="session" aria-label="Since this market opened">
+      <div><dd id="stat-trades">0</dd><dt>trades</dt></div>
+      <div><dd id="stat-shares">0</dd><dt>shares</dt></div>
+      <div><dd id="stat-events">0</dd><dt>engine events</dt></div>
+    </dl>
+    <div class="tape-box">
+      <table class="tape" aria-labelledby="trades-heading">
+        <thead><tr><th scope="col">Time</th><th scope="col" class="num">Price</th><th scope="col" class="num">Quantity</th></tr></thead>
+        <tbody id="tape-rows"></tbody>
+      </table>
+      <p id="tape-empty" class="hint">No trades yet.</p>
+    </div>
+  </section>
+
+  <section class="events" aria-labelledby="events-heading">
+    <div class="events-head">
+      <h2 id="events-heading">What the engine reports</h2>
+      <p class="hint">Every action produces events, newest first. Yellow lines involve your orders.</p>
+    </div>
+    <ol id="event-log" class="event-log" aria-labelledby="events-heading"></ol>
+  </section>
+
+</main>
+
+<section class="speed sheet" id="speed" hidden aria-labelledby="speed-heading">
+  <div class="speed-text">
+    <h2 id="speed-heading">How fast is it?</h2>
+    <p>This runs the project&rsquo;s standard benchmark inside your browser: a stream of new orders,
+    cancels, changes and trades against a book holding 10,000 waiting orders. The page freezes for
+    a moment while it runs.</p>
+  </div>
+  <div class="speed-run">
+    <label class="field">
+      <span class="field-name">Size</span>
+      <select id="bench-size">
+        <option value="2000000">2,000,000 commands</option>
+        <option value="500000">500,000 commands</option>
+      </select>
+    </label>
+    <button id="bench-button" type="button" class="place neutral">Run the benchmark</button>
+    <p id="bench-result" class="bench-result" role="status" aria-live="polite"></p>
+  </div>
+</section>
+
+<section class="about" aria-labelledby="about-heading">
+  <h2 id="about-heading">What happens when you place an order</h2>
+  <ol class="steps">
+    <li><strong>The page calls the engine.</strong> One function call,
+    <code>ome_submit(side, type, price, quantity)</code>, crosses from JavaScript into the C++.
+    No server is involved: the engine is a WebAssembly file your browser downloaded with this
+    page.</li>
+    <li><strong>The engine matches it.</strong> The best price trades first: the highest buyer,
+    the lowest seller. Among orders at the same price, the one that arrived first trades first.
+    Whatever is left of a limit order waits in the book.</li>
+    <li><strong>The engine reports what happened.</strong> Accepted, trade, cancelled, rejected:
+    each is an event, and the page only draws them. It contains no matching logic of its own.</li>
+  </ol>
+  <p class="more">The full project adds a lock-free multi-threaded pipeline, a TCP server with a
+  binary protocol, benchmarks and a full test suite. They are described in the
+  <a href="https://github.com/shreya675/order-matching-engine#readme">README</a>.</p>
+</section>
+
+<footer class="footer">
+  <span>Built by Shreya Jaiswal in C++17.</span>
+  <a href="https://github.com/shreya675/order-matching-engine">github.com/shreya675/order-matching-engine</a>
+</footer>
+
+</div>
+
+<script src="ome.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

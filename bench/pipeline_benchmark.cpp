@@ -1,26 +1,12 @@
-// ome_pipeline_bench: measures the three-thread pipeline
+// ome_pipeline_bench: producer -> matching thread -> consumer, run once with the
+// lock-free queue and once with the mutex queue.
 //
-//     producer thread  ->  matching thread  ->  consumer thread
+// Throughput: first command sent to last event received, producer unthrottled.
+// Latency:    producer paced at a fixed rate; each command is timed from its
+//             scheduled send time to its first event, so stalls are charged to
+//             every command they delay.
 //
-// once with the lock-free queue and once with the mutex queue, so the two can
-// be compared. Nothing else differs between the two runs.
-//
-// It reports:
-//
-//   Throughput  Commands per second from the first command being sent to the
-//               last event being received, with the producer sending as fast
-//               as the pipeline accepts.
-//
-//   Latency     Time from when a command was due to be sent to when its
-//               first event reached the consumer. For this the producer sends
-//               at a steady rate below the pipeline's limit, as real order
-//               flow would arrive. (Sending flat out would only measure how
-//               long commands sit in a full queue.) Timing starts from when
-//               each command was due, not when it was actually sent, so a
-//               stall in the pipeline counts against every command it delays.
-//
-// Every run also checks that the events received match, in order, what the
-// order book produces when called directly on a single thread.
+// Each run is checked against the events produced by a single-threaded book.
 //
 // Usage: ome_pipeline_bench [--commands N] [--depth N] [--seed N] [--runs N]
 //                           [--rate N] [--capacity N]
@@ -58,15 +44,15 @@ using ome::bench::Workload;
 using ome::bench::WorkloadConfig;
 
 using Clock = std::chrono::steady_clock;
-using Nanoseconds = std::uint32_t;  // up to about 4.2 seconds
+using Nanoseconds = std::uint32_t;  // up to ~4.2 s
 
 // ---- Command-line options --------------------------------------------------
 
 struct Options {
     WorkloadConfig workload;
     int runs = 5;
-    std::uint64_t rate = 500'000;         // commands per second in the latency test
-    std::size_t queue_capacity = 65'536;  // messages each queue can hold
+    std::uint64_t rate = 500'000;  // commands/s in the latency test
+    std::size_t queue_capacity = 65'536;
 };
 
 void print_usage() {
@@ -89,7 +75,6 @@ bool parse_number(const char* text, T& value) {
 }
 
 bool parse_options(int argc, char** argv, Options& options) {
-    // Arguments come in pairs: a name, then its value.
     for (int i = 1; i < argc; i += 2) {
         const std::string name = argv[i];
         const char* value = (i + 1 < argc) ? argv[i + 1] : nullptr;
@@ -120,10 +105,9 @@ bool parse_options(int argc, char** argv, Options& options) {
     return true;
 }
 
-// ---- The single-threaded reference -----------------------------------------
+// ---- Single-threaded reference ---------------------------------------------
 
-// What the pipeline must reproduce: how many events the stream generates and
-// their checksum, found by calling the order book directly.
+// Event count and checksum the pipeline must reproduce.
 struct Reference {
     std::uint64_t prefill_events = 0;
     std::uint64_t events = 0;
@@ -154,7 +138,7 @@ Reference run_reference(const Workload& workload) {
     return reference;
 }
 
-// ---- One run of the pipeline -----------------------------------------------
+// ---- One run ---------------------------------------------------------------
 
 std::uint64_t nanoseconds_between(Clock::time_point from, Clock::time_point to) {
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count();
@@ -162,13 +146,12 @@ std::uint64_t nanoseconds_between(Clock::time_point from, Clock::time_point to) 
 }
 
 struct RunResult {
-    double seconds = 0;                  // first command sent to last event received
-    std::uint64_t checksum = 0;          // of the events the consumer received
-    std::vector<Nanoseconds> latencies;  // one per command, if the run was paced
+    double seconds = 0;
+    std::uint64_t checksum = 0;
+    std::vector<Nanoseconds> latencies;  // paced runs only
 };
 
-// Runs the whole workload through a pipeline built on `Queue`.
-// `rate` is commands per second; 0 means send as fast as possible.
+// `rate` is commands per second; 0 means unthrottled.
 template <template <typename> class Queue>
 RunResult run_pipeline(const Workload& workload, const Reference& reference,
                        std::size_t queue_capacity, std::uint64_t rate) {
@@ -182,15 +165,15 @@ RunResult run_pipeline(const Workload& workload, const Reference& reference,
     engine.start();
 
     std::atomic<bool> book_is_filled{false};
-    Clock::time_point start;   // written by this thread before the consumer needs it
-    Clock::time_point finish;  // written by the consumer, read after it is joined
+    Clock::time_point start;
+    Clock::time_point finish;  // written by the consumer
 
     // ---- Consumer thread -------------------------------------------------
     std::thread consumer([&] {
         EventMessage message{};
         unsigned idle_spins = 0;
 
-        // The events from pre-filling the book are not part of the measurement.
+        // Prefill events are not measured.
         for (std::uint64_t received = 0; received < reference.prefill_events;) {
             if (engine.try_receive(message)) {
                 ++received;
@@ -212,9 +195,8 @@ RunResult run_pipeline(const Workload& workload, const Reference& reference,
             ++received;
             checksum.add(message.event);
 
-            // In a paced run the tag is the time the command was due to be
-            // sent. The first event carrying a new tag is that command's
-            // first response.
+            // In a paced run the tag is the scheduled send time. The first event with a
+            // new tag is that command's first response.
             if (paced && message.tag != previous_tag) {
                 previous_tag = message.tag;
                 const std::uint64_t now = nanoseconds_between(start, Clock::now());
@@ -241,11 +223,11 @@ RunResult run_pipeline(const Workload& workload, const Reference& reference,
             engine.submit(command);
         }
     } else {
-        const std::uint64_t gap = 1'000'000'000 / rate;  // nanoseconds between commands
+        const std::uint64_t gap = 1'000'000'000 / rate;  // ns between commands
         for (std::size_t i = 0; i < workload.commands.size(); ++i) {
             const std::uint64_t due = static_cast<std::uint64_t>(i) * gap;
             while (nanoseconds_between(start, Clock::now()) < due) {
-                ome::cpu_pause();  // wait for this command's turn
+                ome::cpu_pause();
             }
             engine.submit(workload.commands[i], due);
         }
@@ -353,7 +335,7 @@ int main(int argc, char** argv) {
     bool all_match = true;
 
     // ---- Throughput -------------------------------------------------------
-    // The two queue types take turns, so both see the same conditions.
+    // Alternate the two queues so both see the same conditions.
     std::vector<double> lock_free_rates;
     std::vector<double> mutex_rates;
     for (int run = 0; run < options.runs; ++run) {
@@ -388,8 +370,7 @@ int main(int argc, char** argv) {
     print_latency_row("lock-free queue", lock_free_paced.latencies);
     print_latency_row("mutex queue", mutex_paced.latencies);
 
-    // If sending took noticeably longer than the schedule allows, the
-    // pipeline could not sustain the rate and a backlog built up.
+    // If sending overran the schedule, the pipeline could not sustain the rate.
     const double scheduled_seconds = commands / static_cast<double>(options.rate);
     if (lock_free_paced.seconds > 1.05 * scheduled_seconds ||
         mutex_paced.seconds > 1.05 * scheduled_seconds) {
