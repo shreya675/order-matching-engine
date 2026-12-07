@@ -4,7 +4,7 @@ A limit order book and matching engine in C++17. It takes buy and sell orders,
 matches them by **price-time priority**, and reports everything that happens
 as a stream of events.
 
-> Status: Phase 4 of 7 in progress (optimisation, all three steps done; final comparison to be recorded). See the roadmap below.
+> Status: Phase 4 of 7 complete (optimised to 3.1x the baseline throughput). See the roadmap below.
 
 ## What it does today
 
@@ -141,41 +141,47 @@ a checksum of every event produced, so two builds that print the same checksum
 are known to have behaved identically. That is how the optimised versions in
 Phase 4 are shown to be faster without being different.
 
-**Baseline results**
-
-These are the numbers for the first version, which used `std::map`,
-`std::list` and `std::unordered_map`, before any optimisation. The
-optimisation log below is measured against them.
-
-Machine: 12th Gen Intel Core i3-1220P, WSL2 (Ubuntu), GCC 15.2.0, Release
-build, single thread. Workload: the default (2,000,000 commands, about 10,000 orders
-in the book, seed 42, checksum `d0dcbb1111e1afb8`).
-
-| Throughput | Commands per second |
-|---|---|
-| Median of 5 runs | 8,813,661 |
-| Best run | 8,915,717 |
-| Worst run | 8,110,057 |
-
-| Latency (nanoseconds) | p50 | p90 | p99 | p99.9 |
-|---|---|---|---|---|
-| All commands | 136 | 197 | 318 | 596 |
-| New limit order | 120 | 162 | 279 | 582 |
-| New IOC order | 105 | 197 | 335 | 629 |
-| New market order | 109 | 199 | 333 | 541 |
-| Cancel | 157 | 200 | 278 | 577 |
-| Modify | 225 | 304 | 402 | 757 |
-
-Each latency figure includes about 21 ns spent reading the clock. The slowest
-single command in the run took 459 microseconds. Outliers of that size are
-most likely the operating system pausing the program or a slow memory
-allocation rather than the matching logic; Phase 4 investigates.
+Results for the first version and for every optimised version are in the
+optimisation log below.
 
 ## Optimisation log
 
 Each optimisation follows the same routine: profile to find the most expensive
-thing, change only that, confirm the checksum is unchanged, then measure. The
-raw benchmark output for every step is kept in `bench/results/`.
+thing, change only that, confirm the checksum is unchanged, then measure.
+
+### Results
+
+The first version used the simplest correct structures: `std::map` for price
+levels, `std::list` for the queue at each price, and `std::unordered_map` to
+find orders by ID. Three changes replaced them one at a time.
+
+| Version | Commands per second | vs baseline | p50 | p99 | p99.9 |
+|---|---|---|---|---|---|
+| Baseline | 4,118,678 | 1.00x | 204 ns | 821 ns | 2,980 ns |
+| Step 1: order pool | 4,720,858 | 1.15x | 198 ns | 689 ns | 2,517 ns |
+| Step 2: flat order index | 5,300,791 | 1.29x | 170 ns | 454 ns | 1,562 ns |
+| Step 3: price ladder | 12,853,386 | 3.12x | 109 ns | 332 ns | 1,294 ns |
+
+The final version processes 3.1 times as many commands per second as the
+baseline. The typical command takes about half as long, and the slowest 1 in
+100 takes 40% of the time it did.
+
+How these were measured: all four versions were rebuilt from Git history and
+run in turn in one session by `bench/compare.sh` (described below), on a 12th
+Gen Intel Core i3-1220P laptop under WSL2 (Ubuntu) with GCC 15.2.0, Release
+build, single thread. Each figure is the median of five rounds on the default
+workload (2,000,000 commands, about 10,000 orders in the book, seed 42).
+Latencies are per command and include about 20 ns for reading the clock. Every
+version printed the same checksum, `d0dcbb1111e1afb8`, so all four made
+exactly the same trades. The full output is in
+`bench/results/comparison.md`.
+
+**Read the ratios, not the absolute numbers.** A laptop's speed changes with
+its power mode, temperature and background load. On this machine the baseline
+alone has measured anywhere from 4.1 to 8.8 million commands per second in
+different sessions (`bench/results/00-baseline.txt` is one of the faster
+ones). The versions are only comparable within a single session, which is why
+the table above comes from one.
 
 ### Where the time went
 
@@ -318,7 +324,7 @@ src/replay_main.cpp            ome_replay
 bench/workload.hpp, .cpp       generator of realistic order streams
 bench/benchmark.cpp            ome_bench
 bench/compare.sh               builds versions from Git history and benchmarks them in turn
-bench/results/                 saved benchmark output for each optimisation step
+bench/results/                 saved benchmark output, including the side-by-side comparison
 tests/                         unit, replay, differential and workload tests
 tests/data/                    scenario file and its expected output
 ```
@@ -365,7 +371,7 @@ a time and records what each change gained.
 - [x] Phase 1: basic order book (limit orders, matching, cancel)
 - [x] Phase 2: market orders, immediate-or-cancel, modify, event stream, replay
 - [x] Phase 3: benchmark harness and baseline results
-- [ ] Phase 4: optimisation (flat price array, memory pool, intrusive lists)
+- [x] Phase 4: optimisation (order pool, flat order index, price ladder): 3.1x throughput
 - [ ] Phase 5: lock-free SPSC queue and multi-threaded pipeline
 - [ ] Phase 6: TCP gateway with a binary protocol (optional)
 - [ ] Phase 7: results write-up
