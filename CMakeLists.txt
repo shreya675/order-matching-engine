@@ -14,6 +14,14 @@ endif()
 option(OME_BUILD_TESTS "Build the unit tests (downloads GoogleTest)" ON)
 option(OME_BUILD_BENCH "Build the benchmark program" ON)
 option(OME_SANITIZE "Enable AddressSanitizer + UBSan (GCC/Clang only)" OFF)
+option(OME_TSAN "Enable ThreadSanitizer, which detects data races (GCC/Clang only)" OFF)
+
+if(OME_SANITIZE AND OME_TSAN)
+  message(FATAL_ERROR "OME_SANITIZE and OME_TSAN cannot be combined; use separate build folders.")
+endif()
+
+# The pipeline runs the order book on its own thread.
+find_package(Threads REQUIRED)
 
 # Strict warnings for our own code.
 function(ome_enable_warnings target)
@@ -30,11 +38,17 @@ add_library(ome
   src/replay.cpp
 )
 target_include_directories(ome PUBLIC include)
+target_link_libraries(ome PUBLIC Threads::Threads)
 ome_enable_warnings(ome)
 
 if(OME_SANITIZE AND NOT MSVC)
   target_compile_options(ome PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
   target_link_options(ome PUBLIC -fsanitize=address,undefined)
+endif()
+
+if(OME_TSAN AND NOT MSVC)
+  target_compile_options(ome PUBLIC -fsanitize=thread -fno-omit-frame-pointer)
+  target_link_options(ome PUBLIC -fsanitize=thread)
 endif()
 
 # ---- Programs ----------------------------------------------------------
@@ -61,6 +75,12 @@ if(OME_BUILD_BENCH)
   add_executable(ome_bench bench/benchmark.cpp)
   target_link_libraries(ome_bench PRIVATE ome_workload)
   ome_enable_warnings(ome_bench)
+
+  # ome_pipeline_bench: measures the three-thread pipeline, comparing the
+  # lock-free queue with the mutex queue.
+  add_executable(ome_pipeline_bench bench/pipeline_benchmark.cpp)
+  target_link_libraries(ome_pipeline_bench PRIVATE ome_workload)
+  ome_enable_warnings(ome_pipeline_bench)
 endif()
 
 # ---- Unit tests --------------------------------------------------------
@@ -80,6 +100,8 @@ if(OME_BUILD_TESTS)
     tests/order_pool_test.cpp
     tests/order_index_test.cpp
     tests/price_ladder_test.cpp
+    tests/queue_test.cpp
+    tests/engine_test.cpp
     tests/replay_test.cpp
     tests/differential_test.cpp
     tests/workload_test.cpp
@@ -98,5 +120,7 @@ if(OME_BUILD_TESTS)
   if(OME_BUILD_BENCH)
     add_test(NAME Benchmark.SmokeRun
              COMMAND ome_bench --commands 20000 --depth 500 --runs 1)
+    add_test(NAME PipelineBenchmark.SmokeRun
+             COMMAND ome_pipeline_bench --commands 20000 --depth 500 --runs 1 --rate 200000)
   endif()
 endif()

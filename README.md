@@ -4,7 +4,7 @@ A limit order book and matching engine in C++17. It takes buy and sell orders,
 matches them by **price-time priority**, and reports everything that happens
 as a stream of events.
 
-> Status: Phase 4 of 7 complete (optimised to 3.1x the baseline throughput). See the roadmap below.
+> Status: Phase 5 of 7 (multi-threaded pipeline built; results to be recorded). See the roadmap below.
 
 ## What it does today
 
@@ -19,6 +19,7 @@ as a stream of events.
 - **Event stream**: every accept, reject, trade, cancel and modify is reported in order
 - **Replay tool**: run a text file of orders through the book and print the events
 - **Benchmark**: measure throughput and per-order latency on a realistic order stream
+- **Multi-threaded pipeline**: the book runs on its own thread between two lock-free queues
 
 ## Worked example
 
@@ -50,6 +51,7 @@ ctest --test-dir build --output-on-failure        # all tests
 ./build/ome_demo                                  # walkthrough
 ./build/ome_replay tests/data/basic_scenario.txt  # replay a file of orders
 ./build/ome_bench                                 # benchmark (takes a few seconds)
+./build/ome_pipeline_bench                        # three-thread pipeline benchmark
 ```
 
 The first configure downloads GoogleTest, so it needs an internet connection.
@@ -60,6 +62,14 @@ To build with memory-error and undefined-behaviour checks (GCC/Clang):
 cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug -DOME_SANITIZE=ON
 cmake --build build-debug
 ctest --test-dir build-debug --output-on-failure
+```
+
+To build with ThreadSanitizer, which detects data races between threads:
+
+```bash
+cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DOME_TSAN=ON
+cmake --build build-tsan
+ctest --test-dir build-tsan --output-on-failure
 ```
 
 ## Command and event format
@@ -293,6 +303,85 @@ figure, and checks that all versions print the same checksum.
 bash bench/compare.sh
 ```
 
+## Multi-threaded pipeline
+
+In a real system, orders arrive over a network and results are sent back out.
+Both are slow and unpredictable next to matching. If one thread did
+everything, a slow network write would delay every order behind it. So the
+engine (`include/ome/engine.hpp`) splits the work across three threads joined
+by two queues:
+
+```
+producer thread  --commands-->  matching thread  --events-->  consumer thread
+```
+
+The matching thread does nothing but take a command from one queue, run it
+through the order book, and put the resulting events on the other.
+
+**One matching thread, on purpose.** All matching happens on a single thread
+in the order commands were queued. The same input therefore always produces
+the same trades, and the order book needs no locks at all.
+
+**Bounded queues.** Each queue has a fixed capacity. When a stage falls
+behind, the stage feeding it has to wait, rather than memory growing without
+limit. This is called back-pressure.
+
+### The lock-free queue
+
+Each queue has exactly one thread writing and one thread reading, which
+allows a design with no locks (`include/ome/spsc_queue.hpp`, where SPSC means
+single producer, single consumer):
+
+- **A ring of slots and two counters.** `tail_` counts items pushed and is
+  written only by the producer. `head_` counts items popped and is written
+  only by the consumer. Because each counter has a single writer, neither
+  thread can overwrite the other's update.
+- **Atomics with release and acquire ordering.** The producer writes the item
+  first and then publishes the new `tail_` with a release store. The consumer
+  reads `tail_` with an acquire load. That pairing guarantees the consumer
+  never sees the new count without also seeing the finished item.
+- **Each counter on its own cache line.** If the two counters shared a cache
+  line, every write by one thread would force the other core to reload the
+  line, although the threads never touch the same variable. This is false
+  sharing. `alignas(64)` keeps them apart.
+- **Cached copies of the other side's counter.** The producer only needs to
+  know that there is room, not the exact `head_`. It keeps its last known
+  value and re-reads the real one only when the queue looks full, and the
+  consumer does the same with `tail_`. In steady flow most operations touch
+  only the thread's own cache line.
+
+For comparison there is a queue with the same interface and storage that
+protects everything with one `std::mutex` (`include/ome/mutex_queue.hpp`).
+The engine is a template over the queue type, so the two pipelines differ in
+nothing else.
+
+### Checking for data races
+
+A lock-free structure can be wrong in ways that ordinary tests never notice.
+As an experiment, the queue's counters were changed from `std::atomic` to
+plain variables: the queue's own tests still passed, and only ThreadSanitizer
+reported the data races. The queue tests, the engine tests and the pipeline
+benchmark are therefore all run under ThreadSanitizer as well, and report no
+races.
+
+### Pipeline benchmark
+
+```bash
+./build/ome_pipeline_bench
+./build/ome_pipeline_bench --rate 200000    # latency test at a lower rate
+```
+
+It runs the same workload as `ome_bench` through the pipeline, once with the
+lock-free queue and once with the mutex queue, taking turns so both see the
+same conditions. It reports end-to-end throughput, and end-to-end latency
+with commands sent at a steady rate. Latency is timed from when each command
+was due to be sent, not when it actually was, so a stall counts against every
+command it delays. Every run is also checked, event by event, against the
+checksum of the single-threaded book.
+
+The pipeline keeps three threads busy, so it needs at least three processors
+to give meaningful numbers.
+
 ## How it is tested
 
 | Test | What it checks |
@@ -303,6 +392,8 @@ bash bench/compare.sh
 | Pool tests (`order_pool_test.cpp`) | Slots are recycled, reused slots start clean, and the pool stops growing once it is recycling |
 | Ladder tests (`price_ladder_test.cpp`) | Best-price search across 64-price block boundaries and long gaps, and agreement with a sorted `std::set` through 200,000 random changes |
 | Index tests (`order_index_test.cpp`) | The hash table stays in agreement with `std::unordered_map` through 400,000 random inserts and erases |
+| Queue tests (`queue_test.cpp`) | Both queues: order, full and empty behaviour, wrap-around, and two threads passing hundreds of thousands of items with none lost, repeated, reordered or half-written |
+| Engine tests (`engine_test.cpp`) | The pipeline delivers exactly the events of the single-threaded book, in order, even with queues of two slots; clean shutdown |
 | Workload tests (`workload_test.cpp`) | The benchmark's order generator is repeatable and produces the mix it claims: orders trade, prices move, the book stays near its target depth |
 
 The differential test is the safety net for later phases. When the data
@@ -316,6 +407,9 @@ include/ome/order_book.hpp     OrderBook interface
 include/ome/order_pool.hpp     recycled storage for waiting orders
 include/ome/order_index.hpp    hash table from order ID to pool slot
 include/ome/price_ladder.hpp   price levels in an array, with a bitmap for best-price search
+include/ome/spsc_queue.hpp     lock-free queue between two threads
+include/ome/mutex_queue.hpp    lock-based queue with the same interface, for comparison
+include/ome/engine.hpp         the order book on its own thread between two queues
 include/ome/replay.hpp         text format for commands and events
 src/order_book.cpp             matching, resting, cancel and modify logic
 src/replay.cpp                 parsing commands, formatting events
@@ -323,6 +417,8 @@ src/main.cpp                   ome_demo
 src/replay_main.cpp            ome_replay
 bench/workload.hpp, .cpp       generator of realistic order streams
 bench/benchmark.cpp            ome_bench
+bench/pipeline_benchmark.cpp   ome_pipeline_bench
+bench/checksum.hpp             event fingerprint shared by both benchmarks
 bench/compare.sh               builds versions from Git history and benchmarks them in turn
 bench/results/                 saved benchmark output, including the side-by-side comparison
 tests/                         unit, replay, differential and workload tests

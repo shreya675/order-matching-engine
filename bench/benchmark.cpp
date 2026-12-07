@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "checksum.hpp"
 #include "ome/order_book.hpp"
 #include "ome/replay.hpp"
 #include "workload.hpp"
@@ -141,13 +142,8 @@ struct Summary {
     std::size_t end_depth = 0;
     ome::Price lowest_trade = 0;
     ome::Price highest_trade = 0;
-    std::uint64_t checksum = 14695981039346656037ULL;  // FNV-1a starting value
+    ome::bench::Checksum checksum;
 };
-
-void mix(std::uint64_t& checksum, std::uint64_t value) {
-    checksum ^= value;
-    checksum *= 1099511628211ULL;  // FNV-1a prime
-}
 
 // One untimed pass that counts what the stream contains and folds every
 // event into a checksum. Two builds that print the same checksum produced
@@ -177,12 +173,7 @@ Summary summarise(const Workload& workload) {
                 ++summary.trades;
             }
             summary.rejects += (event.type == EventType::Rejected) ? 1u : 0u;
-            mix(summary.checksum, static_cast<std::uint64_t>(event.type));
-            mix(summary.checksum, static_cast<std::uint64_t>(event.reason));
-            mix(summary.checksum, event.order_id);
-            mix(summary.checksum, event.resting_id);
-            mix(summary.checksum, static_cast<std::uint64_t>(event.price));
-            mix(summary.checksum, event.quantity);
+            summary.checksum.add(event);
         }
         summary.min_depth = std::min(summary.min_depth, book.order_count());
         summary.max_depth = std::max(summary.max_depth, book.order_count());
@@ -364,7 +355,8 @@ int main(int argc, char** argv) {
     std::printf("  outcome       %s trades, %s rejects, %s events in total\n",
                 with_commas(summary.trades).c_str(), with_commas(summary.rejects).c_str(),
                 with_commas(summary.events).c_str());
-    std::printf("  checksum      %016llx\n", static_cast<unsigned long long>(summary.checksum));
+    std::printf("  checksum      %016llx\n",
+                static_cast<unsigned long long>(summary.checksum.value()));
 
     // ---- Throughput -------------------------------------------------------
     std::vector<double> rates;

@@ -1,0 +1,24 @@
+Pipeline benchmark: producer thread -> matching thread -> consumer thread
+  compiler      GCC 15.2.0
+  processors    12 available to this program
+
+Workload (seed 42)
+  commands      2,000,000 measured, after 10,000 to pre-fill the book
+  events        2,284,355
+  checksum      d0dcbb1111e1afb8 (single thread, no queues)
+  queues        65,536 messages each
+
+Throughput, end to end, in commands/second (5 runs each)
+                           median           best          worst
+  lock-free queue       4,666,488      5,632,253      4,569,882
+  mutex queue             688,064        817,364        640,534
+
+Latency, end to end, at 500,000 commands/second, in nanoseconds
+  (from when a command was due to be sent until its first event arrived)
+                          p50        p90        p99      p99.9          max
+  lock-free queue         881    569,016  6,861,610 11,686,466   13,244,944
+  mutex queue         194,374  4,264,696 18,202,582 24,584,896   26,483,533
+
+Correctness
+  every run delivered exactly the events of the single-threaded reference,
+  in the same order
