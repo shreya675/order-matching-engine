@@ -121,6 +121,12 @@ public:
     // Events may still be waiting in the output queue after this.
     bool finished() const { return finished_.load(std::memory_order_acquire); }
 
+    // How many commands the matching thread has completely dealt with, all of
+    // their events already queued for the consumer. Safe to read from any
+    // thread. A caller that knows how many commands it has submitted can use
+    // this to tell whether any are still in progress.
+    std::uint64_t commands_processed() const { return processed_.load(std::memory_order_acquire); }
+
     // ---- Shutdown ---------------------------------------------------------
 
     // Waits for the matching thread to exit. The matching thread cannot exit
@@ -167,6 +173,9 @@ private:
         for (const Event& event : events) {
             publish(EventMessage{event, message.tag});
         }
+        // Only this thread writes the counter, so a plain load-then-store is
+        // enough; it does not need an atomic increment.
+        processed_.store(processed_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     }
 
     // Queues an event, waiting if the consumer has fallen behind.
@@ -187,6 +196,7 @@ private:
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> discard_output_{false};
     std::atomic<bool> finished_{false};
+    std::atomic<std::uint64_t> processed_{0};
     std::thread thread_;
 };
 

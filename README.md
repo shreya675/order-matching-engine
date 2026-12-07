@@ -4,7 +4,7 @@ A limit order book and matching engine in C++17. It takes buy and sell orders,
 matches them by **price-time priority**, and reports everything that happens
 as a stream of events.
 
-> Status: Phase 5 of 7 complete (lock-free pipeline, 6.8x the throughput of a mutex-based one). See the roadmap below.
+> Status: Phase 6 of 7 complete. See the roadmap below.
 
 ## What it does today
 
@@ -20,6 +20,7 @@ as a stream of events.
 - **Replay tool**: run a text file of orders through the book and print the events
 - **Benchmark**: measure throughput and per-order latency on a realistic order stream
 - **Multi-threaded pipeline**: the book runs on its own thread between two lock-free queues
+- **TCP gateway**: clients connect over the network and trade using a compact binary protocol
 
 ## Worked example
 
@@ -52,6 +53,7 @@ ctest --test-dir build --output-on-failure        # all tests
 ./build/ome_replay tests/data/basic_scenario.txt  # replay a file of orders
 ./build/ome_bench                                 # benchmark (takes a few seconds)
 ./build/ome_pipeline_bench                        # three-thread pipeline benchmark
+./build/ome_netbench                              # benchmark over a TCP connection
 ```
 
 The first configure downloads GoogleTest, so it needs an internet connection.
@@ -420,6 +422,172 @@ that was due during it, and the benchmark deliberately counts that delay. The
 median is the figure that reflects the code. A production system would pin
 each thread to a core reserved for it.
 
+## Network gateway
+
+The gateway (`include/ome/gateway.hpp`) puts the engine behind a TCP server,
+so that separate programs can connect to it and trade, the way a broker's
+system connects to an exchange. It needs Linux, because it uses `epoll`.
+
+```
+clients  <--TCP-->  I/O thread  --commands-->  matching thread
+                        ^                           |
+                        +---------events------------+
+```
+
+### Trying it
+
+In one terminal, start the server:
+
+```bash
+./build/ome_gateway --port 9000
+```
+
+In another, send it a file of orders:
+
+```bash
+./build/ome_send --port 9000 tests/data/basic_scenario.txt
+```
+
+`ome_send` reads the same text commands as `ome_replay`, sends each one to the
+server in binary, and prints the events that come back. For this file the
+output is identical to `tests/data/basic_scenario.expected`: the same results
+as calling the book directly, now from another process over a socket.
+
+### One thread for every connection
+
+A simple server gives each client its own thread, and each thread sits blocked
+waiting for its client. That stops scaling after a few hundred clients, and
+most of the machine's time goes on switching between threads.
+
+Here a single I/O thread serves every client. All sockets are non-blocking, so
+no call ever waits, and `epoll` reports which sockets have data to read or
+room to write. The thread sleeps in `epoll_wait` when nothing is happening and
+polls without sleeping while the engine is still working on commands, so
+replies are picked up as soon as they exist.
+
+Sleeping while idle costs nothing in processor time, but being woken up takes
+tens of microseconds, which lands on the first reply after a quiet spell. The
+gateway can instead be configured to keep polling and never sleep
+(`GatewayOptions::busy_poll`). That gives faster replies at the price of one
+processor core running flat out even with no work, which is the trade
+low-latency systems usually make. The benchmark measures both.
+
+The I/O thread is both the producer and the consumer of the engine's
+lock-free queues, which is exactly the one-producer, one-consumer arrangement
+they require.
+
+### The binary protocol
+
+Text is easy to read but slow to parse: every number has to be converted
+digit by digit. In the binary protocol (`include/ome/wire.hpp`) every field
+sits at a fixed position, so reading a message is a handful of byte copies.
+
+| Message | Direction | Size | Fields after the 4-byte header |
+|---|---|---|---|
+| New order `N` | client to server | 20 bytes | order ID, side, kind, price, quantity |
+| Cancel `C` | client to server | 8 bytes | order ID |
+| Modify `M` | client to server | 16 bytes | order ID, new price, new quantity |
+| Event `E` | server to client | 24 bytes | event type, reject reason, side, order ID, resting order ID, price, quantity |
+
+Every message starts with a 4-byte header holding its length and type. That
+matters because TCP delivers a stream of bytes, not messages: one message can
+arrive in several pieces, and several can arrive glued together. The server
+keeps a buffer per connection and only acts once a whole message is present.
+Numbers are little-endian and are written byte by byte, so the format does
+not depend on how any compiler lays out a struct.
+
+### What the gateway guarantees
+
+- **Order IDs are private to a connection.** Inside the engine an order's ID
+  is the connection's number combined with the client's own ID. Two clients
+  can both use order ID 1, and a client cannot cancel or modify anyone else's
+  orders.
+- **Bad input ends the connection, not the server.** Bytes that cannot be a
+  valid message get that client disconnected. A wrong length is rejected as
+  soon as the header arrives, so a client cannot make the server wait for
+  data that never comes.
+- **A stuck client cannot hurt the others.** If a client stops reading while
+  replies pile up for it, it is disconnected once its backlog passes a limit,
+  so it cannot use up the server's memory.
+- **No lost replies on a clean finish.** A client can send its last order and
+  immediately close its sending side. The server answers everything it
+  received and only then closes the connection.
+- **Back-pressure all the way through.** When the engine's queues are full,
+  the I/O thread drains replies before accepting more commands.
+
+Deliberate simplifications: events go only to the client whose command caused
+them, so the owner of a waiting order is not told when someone else fills it
+(a real exchange sends an execution report to both sides); orders stay in the
+book when their owner disconnects; and there is no login or encryption.
+
+### Network benchmark
+
+```bash
+./build/ome_netbench
+```
+
+It starts a gateway on a free port inside the same program, connects to it
+over the loopback network, and sends the benchmark workload through a real
+TCP connection. It reports throughput when sending as fast as the connection
+accepts, and round-trip latency when sending one command at a time at a
+steady rate, once with the gateway sleeping when idle and once with it
+polling. Every run's replies are checked against the single-threaded book.
+
+### Network results
+
+One run of `ome_netbench` on the same laptop (12th Gen Intel Core i3-1220P,
+WSL2, GCC 15.2.0, Release build; full output in
+`bench/results/05-network.txt`). Client and server are on the same machine,
+so this measures the operating system's network code and the gateway, not a
+real network.
+
+| Round trip at 20,000 commands/s | p50 | p90 | p99 | max |
+|---|---|---|---|---|
+| Gateway sleeps when idle | 223 µs | 5.14 ms | 91.9 ms | 130.8 ms |
+| Gateway keeps polling | 47 µs | 1.78 ms | 8.61 ms | 21.0 ms |
+
+| Throughput, 5 runs of 1,000,000 commands | Commands/s |
+|---|---|
+| Median | 1,404,856 |
+| Best | 9,929,923 |
+| Worst | 538,865 |
+
+Every run's replies were exactly the events of the single-threaded book, in
+the same order.
+
+**Polling answers about five times sooner than sleeping.** The typical round
+trip is 47 microseconds when the gateway never sleeps and 223 when it does.
+The difference is the time this machine takes to wake a sleeping thread, and
+it is paid on every command, because at 20,000 commands a second the gateway
+has time to fall asleep between one command and the next.
+
+**The network costs far more than the matching.** Matching a command takes
+about 0.1 microseconds and the in-memory pipeline answers in about 1. Over
+TCP it takes 47 even with the gateway polling. Nearly all of a round trip is
+spent in the operating system: at least four system calls and two trips
+through its TCP code. This is why exchanges and trading firms put so much
+effort into the network path.
+
+**Throughput varied 18 times over between the best and worst run**, so the
+median is not a figure to rely on. The likely cause is the same wake-up
+cost: when sending flat out, the client's sender and receiver both sleep
+inside the operating system and are woken as data moves, and the latency
+table shows a wake-up here taking anywhere from microseconds to milliseconds.
+The best run shows what the code does when nothing holds it up.
+Throughput is also flattered by batching: thousands of commands travel in
+each system call, which is not how a real client behaves. The round-trip
+figures are the more honest measure.
+
+**The slowest commands took milliseconds, as in the pipeline benchmark.** The
+sleeping row's 99th percentile is consistent with a single pause of about 130
+milliseconds: at this rate such a pause delays the 2,600 commands that were
+due during it, which is 3% of the run. To check that the gateway was not
+oversleeping, it was rebuilt with its idle timeout raised from 0.1 to 20
+seconds, so that any wake-up it missed would show as a 20-second stall. None
+appeared in 24 throughput runs and 2 paced runs (in a second virtual machine
+on the same laptop, not in WSL itself). The pauses are therefore attributed
+to the operating system and hypervisor, which is likely but not proven.
+
 ## How it is tested
 
 | Test | What it checks |
@@ -432,6 +600,8 @@ each thread to a core reserved for it.
 | Index tests (`order_index_test.cpp`) | The hash table stays in agreement with `std::unordered_map` through 400,000 random inserts and erases |
 | Queue tests (`queue_test.cpp`) | Both queues: order, full and empty behaviour, wrap-around, and two threads passing hundreds of thousands of items with none lost, repeated, reordered or half-written |
 | Engine tests (`engine_test.cpp`) | The pipeline delivers exactly the events of the single-threaded book, in order, even with queues of two slots; clean shutdown |
+| Wire tests (`wire_test.cpp`) | The byte layout of each message, every incomplete prefix asking for more data, and every kind of malformed message being refused |
+| Gateway tests (`gateway_test.cpp`) | A real server and real sockets: several clients trading, private order IDs, messages split byte by byte or glued together, bad and stuck clients being dropped, and 20,000 commands matching the book exactly |
 | Workload tests (`workload_test.cpp`) | The benchmark's order generator is repeatable and produces the mix it claims: orders trade, prices move, the book stays near its target depth |
 
 The differential test is the safety net for later phases. When the data
@@ -448,14 +618,23 @@ include/ome/price_ladder.hpp   price levels in an array, with a bitmap for best-
 include/ome/spsc_queue.hpp     lock-free queue between two threads
 include/ome/mutex_queue.hpp    lock-based queue with the same interface, for comparison
 include/ome/engine.hpp         the order book on its own thread between two queues
+include/ome/wire.hpp           the binary network protocol
+include/ome/gateway.hpp        TCP server in front of the engine (Linux)
+include/ome/tcp_client.hpp     simple client used by the tests and the benchmark
 include/ome/replay.hpp         text format for commands and events
 src/order_book.cpp             matching, resting, cancel and modify logic
 src/replay.cpp                 parsing commands, formatting events
+src/wire.cpp                   encoding and decoding network messages
+src/gateway.cpp                the TCP server
+src/tcp_client.cpp             the TCP client
 src/main.cpp                   ome_demo
 src/replay_main.cpp            ome_replay
+src/gateway_main.cpp           ome_gateway
+src/send_main.cpp              ome_send
 bench/workload.hpp, .cpp       generator of realistic order streams
 bench/benchmark.cpp            ome_bench
 bench/pipeline_benchmark.cpp   ome_pipeline_bench
+bench/net_benchmark.cpp        ome_netbench
 bench/checksum.hpp             event fingerprint shared by both benchmarks
 bench/compare.sh               builds versions from Git history and benchmarks them in turn
 bench/results/                 saved benchmark output, including the side-by-side comparison
@@ -507,5 +686,5 @@ a time and records what each change gained.
 - [x] Phase 3: benchmark harness and baseline results
 - [x] Phase 4: optimisation (order pool, flat order index, price ladder): 3.1x throughput
 - [x] Phase 5: lock-free SPSC queue and multi-threaded pipeline: 6.8x a mutex-based pipeline
-- [ ] Phase 6: TCP gateway with a binary protocol (optional)
+- [x] Phase 6: TCP gateway with a binary protocol: 47 microsecond median round trip over loopback
 - [ ] Phase 7: results write-up

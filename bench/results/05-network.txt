@@ -1,0 +1,24 @@
+Network benchmark: client -> TCP -> gateway -> matching engine -> TCP -> client
+  compiler      GCC 15.2.0
+  processors    12 available to this program
+
+Workload (seed 42)
+  commands      1,000,000 measured, after 10,000 to pre-fill the book
+  on the wire   14,935,988 bytes of commands, 27,402,384 bytes of replies
+  checksum      9f9e1379ca81627d (single thread, no network)
+
+Throughput over TCP, in commands/second (5 runs)
+  median        1,404,856
+  best          9,929,923
+  worst         538,865
+
+Round-trip latency at 20,000 commands/second, in nanoseconds
+  (80,000 commands, each timed from when it was due to be sent until its first
+  reply arrived)
+  gateway when idle             p50        p90        p99      p99.9          max
+  sleeps until needed       222,903  5,137,693 91,889,564 126,845,656  130,788,757
+  keeps polling              46,766  1,778,350  8,611,559 17,027,396   20,970,752
+
+Correctness
+  every run's replies were exactly the events of the single-threaded book,
+  in the same order
