@@ -75,12 +75,12 @@ void OrderBook::unlink(Level& level, Slot slot) {
 template <typename Levels, typename Crosses>
 void OrderBook::match(Order& incoming, Levels& opposite, Crosses crosses, Events& out) {
     while (incoming.quantity > 0 && !opposite.empty()) {
-        auto best = opposite.begin();  // best price on the other side
-        if (!crosses(best->first)) {
+        const Price best = opposite.best_price();  // best price on the other side
+        if (!crosses(best)) {
             break;  // prices no longer overlap, so nothing more can trade
         }
 
-        Level& level = best->second;
+        Level& level = opposite.level(best);
         while (incoming.quantity > 0 && !level.empty()) {
             const Slot slot = level.head;  // oldest order at this price
             Order& resting = pool_[slot].order;
@@ -99,7 +99,7 @@ void OrderBook::match(Order& incoming, Levels& opposite, Crosses crosses, Events
         }
 
         if (level.empty()) {
-            opposite.erase(best);  // never leave an empty price level behind
+            opposite.mark_empty(best);  // the next best price takes over
         }
     }
 }
@@ -107,7 +107,11 @@ void OrderBook::match(Order& incoming, Levels& opposite, Crosses crosses, Events
 template <typename Levels>
 void OrderBook::rest(const Order& order, Levels& own_side) {
     const Slot slot = pool_.allocate(order);
-    append(own_side[order.price], slot);  // creates the level if it is new
+    Level& level = own_side.level(order.price);
+    if (level.empty()) {
+        own_side.mark_occupied(order.price);  // first order at this price
+    }
+    append(level, slot);
     index_.insert(order.id, slot);
 }
 
@@ -142,13 +146,29 @@ void OrderBook::execute(Order& incoming, OrderType type, Events& out) {
 
 // ---- Public operations ---------------------------------------------------
 
+namespace {
+
+// The band must start at 1 tick or above and must not be upside down.
+Price valid_min(Price min_price) { return std::max<Price>(min_price, 1); }
+Price valid_max(Price min_price, Price max_price) {
+    return std::max(max_price, valid_min(min_price));
+}
+
+}  // namespace
+
+OrderBook::OrderBook(Price min_price, Price max_price)
+    : min_price_(valid_min(min_price)),
+      max_price_(valid_max(min_price, max_price)),
+      bids_(min_price_, max_price_),
+      asks_(min_price_, max_price_) {}
+
 bool OrderBook::submit(const NewOrder& request, Events& out) {
     const bool is_market = (request.type == OrderType::Market);
 
     if (request.quantity == 0) {
         return reject(request.id, RejectReason::ZeroQuantity, out);
     }
-    if (!is_market && request.price <= 0) {
+    if (!is_market && !in_band(request.price)) {
         return reject(request.id, RejectReason::InvalidPrice, out);
     }
     if (contains(request.id)) {
@@ -180,7 +200,7 @@ bool OrderBook::modify(OrderId id, Price new_price, Quantity new_quantity, Event
     if (new_quantity == 0) {
         return reject(id, RejectReason::ZeroQuantity, out);
     }
-    if (new_price <= 0) {
+    if (!in_band(new_price)) {
         return reject(id, RejectReason::InvalidPrice, out);
     }
 
@@ -208,10 +228,10 @@ bool OrderBook::modify(OrderId id, Price new_price, Quantity new_quantity, Event
 
 template <typename Levels>
 void OrderBook::erase_from(Levels& side, Price price, Slot slot) {
-    const auto level = side.find(price);
-    unlink(level->second, slot);
-    if (level->second.empty()) {
-        side.erase(level);
+    Level& level = side.level(price);
+    unlink(level, slot);
+    if (level.empty()) {
+        side.mark_empty(price);
     }
 }
 
@@ -232,24 +252,23 @@ std::optional<Price> OrderBook::best_bid() const {
     if (bids_.empty()) {
         return std::nullopt;
     }
-    return bids_.begin()->first;
+    return bids_.best_price();
 }
 
 std::optional<Price> OrderBook::best_ask() const {
     if (asks_.empty()) {
         return std::nullopt;
     }
-    return asks_.begin()->first;
+    return asks_.best_price();
 }
 
 template <typename Levels>
 Quantity OrderBook::total_at(const Levels& side, Price price) const {
-    const auto level = side.find(price);
-    if (level == side.end()) {
+    if (!in_band(price)) {
         return 0;
     }
     Quantity total = 0;
-    for (Slot slot = level->second.head; slot != OrderPool::kNone; slot = pool_[slot].next) {
+    for (Slot slot = side.level(price).head; slot != OrderPool::kNone; slot = pool_[slot].next) {
         total += pool_[slot].order.quantity;
     }
     return total;

@@ -521,6 +521,130 @@ TEST(Modify, IsRejectedForBadRequests) {
     EXPECT_EQ(book.volume_at(Side::Buy, 10000), 10u);
 }
 
+// ---- Price band ----------------------------------------------------------
+
+TEST(PriceBand, DefaultBandIsOneTickToTwoThousandRupees) {
+    OrderBook book;
+    EXPECT_EQ(book.min_price(), 1);
+    EXPECT_EQ(book.max_price(), 200'000);
+}
+
+TEST(PriceBand, AcceptsPricesAtBothEdgesOfTheBand) {
+    OrderBook book(9'000, 11'000);
+    Events events;
+
+    EXPECT_TRUE(book.submit(limit(1, Side::Buy, 9'000, 10), events));
+    EXPECT_TRUE(book.submit(limit(2, Side::Sell, 11'000, 10), events));
+
+    EXPECT_EQ(*book.best_bid(), 9'000);
+    EXPECT_EQ(*book.best_ask(), 11'000);
+}
+
+TEST(PriceBand, RejectsLimitAndIocPricesOutsideTheBand) {
+    OrderBook book(9'000, 11'000);
+    Events events;
+
+    EXPECT_FALSE(book.submit(limit(1, Side::Buy, 8'999, 10), events));
+    EXPECT_FALSE(book.submit(limit(2, Side::Sell, 11'001, 10), events));
+    EXPECT_FALSE(book.submit(ioc(3, Side::Buy, 11'001, 10), events));
+
+    ASSERT_EQ(events.size(), 3u);
+    for (const Event& event : events) {
+        EXPECT_TRUE(event.type == EventType::Rejected);
+        EXPECT_TRUE(event.reason == RejectReason::InvalidPrice);
+    }
+    EXPECT_EQ(book.order_count(), 0u);
+}
+
+TEST(PriceBand, MarketOrdersAreNotSubjectToTheBand) {
+    OrderBook book(9'000, 11'000);
+    place(book, limit(1, Side::Sell, 10'000, 10));
+
+    // A market order names no price, so the band has nothing to check.
+    const Events fills = trades(place(book, market(2, Side::Buy, 10)));
+    ASSERT_EQ(fills.size(), 1u);
+    EXPECT_EQ(fills[0].price, 10'000);
+}
+
+TEST(PriceBand, ModifyToAPriceOutsideTheBandIsRejectedAndChangesNothing) {
+    OrderBook book(9'000, 11'000);
+    place(book, limit(1, Side::Buy, 10'000, 10));
+    Events events;
+
+    EXPECT_FALSE(book.modify(1, 11'001, 10, events));
+    EXPECT_FALSE(book.modify(1, 8'999, 10, events));
+
+    ASSERT_EQ(events.size(), 2u);
+    EXPECT_TRUE(events[0].reason == RejectReason::InvalidPrice);
+    EXPECT_TRUE(events[1].reason == RejectReason::InvalidPrice);
+    EXPECT_EQ(book.volume_at(Side::Buy, 10'000), 10u);
+}
+
+TEST(PriceBand, VolumeOutsideTheBandIsZero) {
+    OrderBook book(9'000, 11'000);
+    EXPECT_EQ(book.volume_at(Side::Buy, 5), 0u);
+    EXPECT_EQ(book.volume_at(Side::Sell, 1'000'000), 0u);
+    EXPECT_EQ(book.volume_at(Side::Buy, -3), 0u);
+}
+
+TEST(PriceBand, NonsensicalBandsAreCorrected) {
+    // The lowest price is always at least one tick.
+    OrderBook from_zero(0, 100);
+    EXPECT_EQ(from_zero.min_price(), 1);
+    EXPECT_EQ(from_zero.max_price(), 100);
+
+    // An upside-down band collapses to a single price.
+    OrderBook upside_down(500, 100);
+    EXPECT_EQ(upside_down.min_price(), 500);
+    EXPECT_EQ(upside_down.max_price(), 500);
+
+    Events events;
+    EXPECT_TRUE(upside_down.submit(limit(1, Side::Buy, 500, 10), events));
+    EXPECT_FALSE(upside_down.submit(limit(2, Side::Buy, 501, 10), events));
+}
+
+TEST(PriceBand, BestPricesAreFoundAcrossVeryWideGaps) {
+    OrderBook book;  // default band: 1 to 200,000
+    place(book, limit(1, Side::Sell, 200'000, 10));
+    place(book, limit(2, Side::Sell, 100'000, 10));
+    place(book, limit(3, Side::Sell, 50, 10));
+    place(book, limit(4, Side::Buy, 40, 10));
+    place(book, limit(5, Side::Buy, 2, 10));
+    place(book, limit(6, Side::Buy, 1, 10));
+    Events events;
+
+    EXPECT_EQ(*book.best_ask(), 50);
+    book.cancel(3, events);
+    EXPECT_EQ(*book.best_ask(), 100'000);
+    book.cancel(2, events);
+    EXPECT_EQ(*book.best_ask(), 200'000);
+    book.cancel(1, events);
+    EXPECT_FALSE(book.best_ask().has_value());
+
+    EXPECT_EQ(*book.best_bid(), 40);
+    book.cancel(4, events);
+    EXPECT_EQ(*book.best_bid(), 2);
+    book.cancel(5, events);
+    EXPECT_EQ(*book.best_bid(), 1);
+    book.cancel(6, events);
+    EXPECT_FALSE(book.best_bid().has_value());
+}
+
+TEST(PriceBand, MarketOrderSweepsLevelsThatAreFarApart) {
+    OrderBook book;
+    place(book, limit(1, Side::Sell, 100, 10));
+    place(book, limit(2, Side::Sell, 70'000, 10));
+    place(book, limit(3, Side::Sell, 199'999, 10));
+
+    const Events fills = trades(place(book, market(4, Side::Buy, 30)));
+
+    ASSERT_EQ(fills.size(), 3u);
+    EXPECT_EQ(fills[0].price, 100);
+    EXPECT_EQ(fills[1].price, 70'000);
+    EXPECT_EQ(fills[2].price, 199'999);
+    EXPECT_FALSE(book.best_ask().has_value());
+}
+
 // ---- Rejected orders and the event record --------------------------------
 
 TEST(Events, AcceptedEventCarriesTheOrderDetails) {

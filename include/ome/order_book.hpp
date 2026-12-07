@@ -1,13 +1,12 @@
 #pragma once
 
 #include <cstddef>
-#include <functional>
-#include <map>
 #include <optional>
 #include <vector>
 
 #include "ome/order_index.hpp"
 #include "ome/order_pool.hpp"
+#include "ome/price_ladder.hpp"
 #include "ome/types.hpp"
 
 namespace ome {
@@ -20,16 +19,32 @@ namespace ome {
 // caller, and also returns true if the request was accepted. The caller owns
 // the list so it can be reused between calls without allocating each time.
 //
+// The book accepts prices inside a fixed band, chosen when it is created, in
+// the same way an exchange sets a daily price band for each instrument.
+//
 // Not thread-safe. It is meant to be owned by a single matching thread.
 class OrderBook {
 public:
     using Events = std::vector<Event>;
 
+    // The band used when none is given: Rs 0.01 to Rs 2,000.00 in paise.
+    static constexpr Price kDefaultMinPrice = 1;
+    static constexpr Price kDefaultMaxPrice = 200'000;
+
+    // Creates a book that accepts limit prices from `min_price` to `max_price`
+    // inclusive. The lowest possible price is 1 tick; a smaller `min_price` is
+    // raised to 1, and a `max_price` below the minimum is raised to match it.
+    // Memory use grows with the width of the band (about 16 bytes per price).
+    explicit OrderBook(Price min_price = kDefaultMinPrice, Price max_price = kDefaultMaxPrice);
+
+    Price min_price() const { return min_price_; }
+    Price max_price() const { return max_price_; }
+
     // Place an order. Emits Accepted, then one Trade per fill. A Limit order's
     // unfilled remainder waits in the book. An ImmediateOrCancel or Market
     // order's remainder is cancelled (one Cancelled event).
-    // Rejected for: zero quantity, a limit price of zero or less, or an ID
-    // that is already waiting in the book.
+    // Rejected for: zero quantity, a limit price outside the price band, or
+    // an ID that is already waiting in the book.
     bool submit(const NewOrder& order, Events& out);
 
     // Remove a waiting order. Rejected if no such order is in the book.
@@ -40,7 +55,7 @@ public:
     //     place in the queue.
     //   - New price or a larger quantity: the order moves to the back of the
     //     queue at its new price, and trades at once if that price crosses.
-    // Rejected for an unknown order, zero quantity, or a price of zero or less.
+    // Rejected for an unknown order, zero quantity, or a price outside the band.
     bool modify(OrderId id, Price new_price, Quantity new_quantity, Events& out);
 
     // Highest price any buyer is waiting at. Empty if there are no bids.
@@ -60,22 +75,11 @@ public:
 private:
     using Slot = OrderPool::Slot;
 
-    // All orders at one price, as a first-in-first-out queue. The orders
-    // themselves live in the pool; a level only records which slot is at the
-    // front (the oldest order) and which is at the back (the newest). Each
-    // order's `prev` and `next` chain the rest together, so an order can be
-    // taken out of the middle in O(1) without searching.
-    struct Level {
-        Slot head = OrderPool::kNone;
-        Slot tail = OrderPool::kNone;
+    // Buyers want the highest bid first, sellers the lowest ask first.
+    using BidLevels = PriceLadder<BestIs::Highest>;
+    using AskLevels = PriceLadder<BestIs::Lowest>;
 
-        bool empty() const { return head == OrderPool::kNone; }
-    };
-
-    // Bids iterate from the highest price down, asks from the lowest price up,
-    // so begin() is always the best price on either side.
-    using BidLevels = std::map<Price, Level, std::greater<Price>>;
-    using AskLevels = std::map<Price, Level>;
+    bool in_band(Price price) const { return price >= min_price_ && price <= max_price_; }
 
     // Match `incoming`, then rest or cancel whatever is left, by order type.
     void execute(Order& incoming, OrderType type, Events& out);
@@ -101,8 +105,11 @@ private:
     void append(Level& level, Slot slot);  // join the back of the queue
     void unlink(Level& level, Slot slot);  // leave the queue from anywhere in it
 
+    Price min_price_;
+    Price max_price_;
+
     OrderPool pool_;  // every waiting order
-    BidLevels bids_;
+    BidLevels bids_;  // a queue of orders for every price in the band
     AskLevels asks_;
 
     // Which pool slot each waiting order is in, so cancel() and modify() do

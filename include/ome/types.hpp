@@ -56,7 +56,7 @@ enum class EventType : std::uint8_t { Accepted, Rejected, Trade, Cancelled, Modi
 enum class RejectReason : std::uint8_t {
     None,
     ZeroQuantity,
-    InvalidPrice,  // limit price of zero or less
+    InvalidPrice,  // limit price outside the book's price band (zero and below always are)
     DuplicateId,   // an order with this ID is already waiting in the book
     UnknownOrder,  // cancel or modify of an order that is not in the book
 };

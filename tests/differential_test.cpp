@@ -55,7 +55,7 @@ public:
         if (request.quantity == 0) {
             return reject(request.id, RejectReason::ZeroQuantity, out);
         }
-        if (!is_market && request.price <= 0) {
+        if (!is_market && !in_band(request.price)) {
             return reject(request.id, RejectReason::InvalidPrice, out);
         }
         if (find(request.id) != waiting_.end()) {
@@ -87,7 +87,7 @@ public:
         if (new_quantity == 0) {
             return reject(id, RejectReason::ZeroQuantity, out);
         }
-        if (new_price <= 0) {
+        if (!in_band(new_price)) {
             return reject(id, RejectReason::InvalidPrice, out);
         }
 
@@ -133,6 +133,11 @@ public:
 
 private:
     using Orders = std::vector<WaitingOrder>;
+
+    // The same price band as a default OrderBook.
+    static bool in_band(Price price) {
+        return price >= OrderBook::kDefaultMinPrice && price <= OrderBook::kDefaultMaxPrice;
+    }
 
     void execute(WaitingOrder incoming, OrderType type, Events& out) {
         while (incoming.quantity > 0) {
@@ -213,9 +218,10 @@ private:
 
 // ---- Random commands -------------------------------------------------------
 
-// Prices stay in a narrow band so that orders cross often, and now and then a
-// command is deliberately bad (zero quantity, zero price, reused or unknown
-// ID) so the rejection paths are exercised as well.
+// Prices stay in a narrow range so that orders cross often, and now and then a
+// command is deliberately bad (zero quantity, a price of zero or above the
+// book's price band, a reused or unknown ID) so the rejection paths are
+// exercised as well.
 class CommandGenerator {
 public:
     explicit CommandGenerator(unsigned seed) : rng_(seed) {}
@@ -254,7 +260,16 @@ private:
 
     OrderId existing_or_unknown_id() { return 1 + pick(static_cast<unsigned>(next_id_ + 2)); }
 
-    Price price() { return pick(50) == 0 ? 0 : 9990 + static_cast<Price>(pick(21)); }
+    Price price() {
+        const unsigned roll = pick(100);
+        if (roll == 0) {
+            return 0;  // below the band
+        }
+        if (roll == 1) {
+            return OrderBook::kDefaultMaxPrice + 1;  // above the band
+        }
+        return 9990 + static_cast<Price>(pick(21));
+    }
 
     Quantity quantity() { return pick(50) == 0 ? 0 : 1 + pick(40); }
 

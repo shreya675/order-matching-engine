@@ -4,7 +4,7 @@ A limit order book and matching engine in C++17. It takes buy and sell orders,
 matches them by **price-time priority**, and reports everything that happens
 as a stream of events.
 
-> Status: Phase 4 of 7 in progress (optimisation, step 2 of 3 done). See the roadmap below.
+> Status: Phase 4 of 7 in progress (optimisation, all three steps done; final comparison to be recorded). See the roadmap below.
 
 ## What it does today
 
@@ -14,6 +14,7 @@ as a stream of events.
 - **Cancel** a waiting order in constant time
 - **Modify** a waiting order's price or quantity, with correct queue-priority rules
 - **Price priority**: the highest bid and lowest ask trade first
+- **Price band**: each book accepts prices in a fixed range and refuses orders outside it
 - **Time priority**: at the same price, the earliest order trades first
 - **Event stream**: every accept, reject, trade, cancel and modify is reported in order
 - **Replay tool**: run a text file of orders through the book and print the events
@@ -238,6 +239,54 @@ of following pointers to scattered nodes.
 Allocation fell from 86 to 1 (what remains is `std::map` creating a node when
 a new price level appears), and simulated data-cache misses fell by 27%.
 
+### Step 3: price levels in an array
+
+**Change.** Each side of the book kept its price levels in a `std::map`, a
+balanced tree. Reaching a level meant walking about eight tree nodes, and a
+level appearing or emptying meant allocating or freeing a node and
+rebalancing the tree. Now every price in the book's band has a fixed place in
+an array (`include/ome/price_ladder.hpp`), so reaching a level is one
+subtraction and one array access.
+
+An array cannot directly answer "what is the best price that has orders?", so
+two things do:
+
+- The current best level is remembered, so the common case costs nothing.
+- A bitmap holds one bit per price, set when that level has orders. When the
+  best level empties, the next one is found by scanning the bitmap 64 prices
+  at a time, using a single processor instruction per 64-bit word.
+
+This requires knowing the range of valid prices in advance. The book now
+takes a price band when it is created and refuses limit prices outside it,
+which is also how real exchanges behave: each instrument has a daily price
+band.
+
+**Why it helps.** A tree walk is a chain of memory reads where each address
+depends on the previous read, and each read is likely to miss the cache. The
+array replaces that chain with a single read at a known address, and the
+levels near the market sit next to each other in memory.
+
+**Effect on the profile.** Instructions per command fell from 325 to 238, and
+no memory is allocated per command at all. Simulated data-cache read misses
+are now half the baseline's.
+
+**A lesson from this step.** In the baseline profile `std::map` accounted for
+only 13% of instructions, yet removing it gave the largest speed-up of the
+three steps. Instruction counts understate the cost of pointer chasing,
+because a cache miss costs far more time than the instruction that causes it.
+
+### Comparing the versions fairly
+
+A single run on a laptop can vary by 20% with temperature and background
+activity, so the versions are compared by `bench/compare.sh`. It rebuilds each
+one from Git history with identical settings, runs them in turn for several
+rounds so they all see the same conditions, reports the median of every
+figure, and checks that all versions print the same checksum.
+
+```bash
+bash bench/compare.sh
+```
+
 ## How it is tested
 
 | Test | What it checks |
@@ -246,6 +295,7 @@ a new price level appears), and simulated data-cache misses fell by 27%.
 | Replay tests (`replay_test.cpp`) | The text format, and that a scenario file produces exactly the expected event file |
 | Differential test (`differential_test.cpp`) | 100,000 random commands produce exactly the same events as a second, deliberately simple implementation |
 | Pool tests (`order_pool_test.cpp`) | Slots are recycled, reused slots start clean, and the pool stops growing once it is recycling |
+| Ladder tests (`price_ladder_test.cpp`) | Best-price search across 64-price block boundaries and long gaps, and agreement with a sorted `std::set` through 200,000 random changes |
 | Index tests (`order_index_test.cpp`) | The hash table stays in agreement with `std::unordered_map` through 400,000 random inserts and erases |
 | Workload tests (`workload_test.cpp`) | The benchmark's order generator is repeatable and produces the mix it claims: orders trade, prices move, the book stays near its target depth |
 
@@ -259,6 +309,7 @@ include/ome/types.hpp          orders, events and the basic types
 include/ome/order_book.hpp     OrderBook interface
 include/ome/order_pool.hpp     recycled storage for waiting orders
 include/ome/order_index.hpp    hash table from order ID to pool slot
+include/ome/price_ladder.hpp   price levels in an array, with a bitmap for best-price search
 include/ome/replay.hpp         text format for commands and events
 src/order_book.cpp             matching, resting, cancel and modify logic
 src/replay.cpp                 parsing commands, formatting events
@@ -266,6 +317,7 @@ src/main.cpp                   ome_demo
 src/replay_main.cpp            ome_replay
 bench/workload.hpp, .cpp       generator of realistic order streams
 bench/benchmark.cpp            ome_bench
+bench/compare.sh               builds versions from Git history and benchmarks them in turn
 bench/results/                 saved benchmark output for each optimisation step
 tests/                         unit, replay, differential and workload tests
 tests/data/                    scenario file and its expected output
@@ -277,10 +329,10 @@ tests/data/                    scenario file and its expected output
 Rs 100.50 is stored as `10050`. Integers compare exactly; floating-point
 prices can differ in the last bit and split one price level into two.
 
-**Each side is a sorted map of price levels.** Bids sort from the highest
-price down and asks from the lowest price up, so the best price on either side
-is always the first element. Finding or creating a level is O(log L) for L
-price levels.
+**Each side is an array of price levels.** Every price in the book's band has
+its own slot, so reaching a level is O(1). The best price is cached, and a
+bitmap of non-empty levels finds the next best one when a level empties (see
+the optimisation log).
 
 **Each price level is a FIFO queue.** New orders join the back and fills come
 from the front, which is what gives time priority. The queue is an intrusive
