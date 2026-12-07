@@ -4,7 +4,7 @@ A limit order book and matching engine in C++17. It takes buy and sell orders,
 matches them by **price-time priority**, and reports everything that happens
 as a stream of events.
 
-> Status: Phase 5 of 7 (multi-threaded pipeline built; results to be recorded). See the roadmap below.
+> Status: Phase 5 of 7 complete (lock-free pipeline, 6.8x the throughput of a mutex-based one). See the roadmap below.
 
 ## What it does today
 
@@ -361,8 +361,8 @@ A lock-free structure can be wrong in ways that ordinary tests never notice.
 As an experiment, the queue's counters were changed from `std::atomic` to
 plain variables: the queue's own tests still passed, and only ThreadSanitizer
 reported the data races. The queue tests, the engine tests and the pipeline
-benchmark are therefore all run under ThreadSanitizer as well, and report no
-races.
+benchmark have therefore all been run under ThreadSanitizer as well, and it
+reports no races.
 
 ### Pipeline benchmark
 
@@ -381,6 +381,44 @@ checksum of the single-threaded book.
 
 The pipeline keeps three threads busy, so it needs at least three processors
 to give meaningful numbers.
+
+### Pipeline results
+
+One run of `ome_pipeline_bench` on the same laptop (12th Gen Intel Core
+i3-1220P, WSL2, GCC 15.2.0, Release build; full output in
+`bench/results/04-pipeline.txt`). The two pipelines are identical except for
+the queue.
+
+| | Lock-free queue | Mutex queue |
+|---|---|---|
+| Throughput, median of 5 runs | 4,666,488 commands/s | 688,064 commands/s |
+| Latency at 500,000 commands/s, p50 | 881 ns | 194,374 ns |
+| Latency, p90 | 0.57 ms | 4.26 ms |
+| Latency, p99 | 6.86 ms | 18.20 ms |
+
+With the lock-free queue the pipeline carries 6.8 times as many commands per
+second, and the typical command gets its first response in under a
+microsecond instead of about 0.2 milliseconds. Every run delivered exactly the
+events of the single-threaded book, in the same order.
+
+Two things about these numbers need explaining.
+
+**The pipeline is slower than the single-threaded book.** `ome_bench`
+measured 12.9 million commands per second on one thread the same afternoon;
+the pipeline manages 4.7 million. That is expected. Handing a command from one
+processor core to another means moving cache lines between cores, and that
+costs more than matching the command does. The pipeline is not there to raise
+the in-memory figure. It is there so that slow, unpredictable work such as
+network input and output cannot delay the matching thread.
+
+**The slowest commands took milliseconds.** From the 90th percentile upwards
+the latencies are in milliseconds for both queues. In testing, the same
+pattern appeared at lower sending rates and with different idle strategies,
+which points to the operating system and hypervisor pausing the busy threads
+rather than to the queues: a pause of a few milliseconds delays every command
+that was due during it, and the benchmark deliberately counts that delay. The
+median is the figure that reflects the code. A production system would pin
+each thread to a core reserved for it.
 
 ## How it is tested
 
@@ -468,6 +506,6 @@ a time and records what each change gained.
 - [x] Phase 2: market orders, immediate-or-cancel, modify, event stream, replay
 - [x] Phase 3: benchmark harness and baseline results
 - [x] Phase 4: optimisation (order pool, flat order index, price ladder): 3.1x throughput
-- [ ] Phase 5: lock-free SPSC queue and multi-threaded pipeline
+- [x] Phase 5: lock-free SPSC queue and multi-threaded pipeline: 6.8x a mutex-based pipeline
 - [ ] Phase 6: TCP gateway with a binary protocol (optional)
 - [ ] Phase 7: results write-up
